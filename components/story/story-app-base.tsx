@@ -1167,6 +1167,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
     memorySettings: StoryMemorySettings;
     insertIndex?: number;
     storyTimeLabel?: string;
+    storyDateAnchor?: string;
     initialContent?: string;
   }) {
     if (!activeOwnerId || !activeCharacterId) return;
@@ -1197,9 +1198,14 @@ export function StoryApp({ onClose }: StoryAppProps) {
         baseSession: mainSession,
       });
     const trimmedLabel = input.storyTimeLabel?.trim();
+    const trimmedAnchor = input.storyDateAnchor?.trim();
     const initialBody = input.initialContent?.trim();
-    if (trimmedLabel) {
-      updateStorySession(session.id, { storyTimeLabel: trimmedLabel, updatedAt: session.updatedAt });
+    if (trimmedLabel || trimmedAnchor) {
+      updateStorySession(session.id, {
+        ...(trimmedLabel ? { storyTimeLabel: trimmedLabel } : {}),
+        ...(trimmedAnchor ? { storyDateAnchor: trimmedAnchor } : {}),
+        updatedAt: session.updatedAt,
+      });
     }
     if (initialBody) {
       pushStoryMessage({

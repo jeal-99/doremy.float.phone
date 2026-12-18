@@ -15,7 +15,7 @@ import {
 import { GripVertical } from "lucide-react";
 import { Avatar } from "@/components/ui/primitives";
 import type { Character } from "@/lib/character-types";
-import { analyzeStoryTimelinePlacement } from "@/lib/story-engine";
+import { analyzeBatchStoryTimelines, analyzeStoryTimelinePlacement } from "@/lib/story-engine";
 import { DEFAULT_STORY_MEMORY_SETTINGS, resolveStoryMemorySettings, type StoryGroup, type StorySession, type StoryMemorySettings } from "@/lib/story-storage";
 import { fileToUserAvatarDataUrl } from "@/lib/user-avatar-image";
 
@@ -26,6 +26,7 @@ export type StoryBranchCreateInput = {
   memorySettings: StoryMemorySettings;
   insertIndex?: number;
   storyTimeLabel?: string;
+  storyDateAnchor?: string;
   initialContent?: string;
 };
 
@@ -82,9 +83,23 @@ export function StoryPaginationManager(props: StoryPaginationManagerProps) {
   const [tagDraft, setTagDraft] = useState("");
   const [insertIndexDraft, setInsertIndexDraft] = useState<number>(props.sessions.length);
   const [storyTimeLabelDraft, setStoryTimeLabelDraft] = useState("");
+  const [storyDateAnchorDraft, setStoryDateAnchorDraft] = useState("");
   const [initialContentDraft, setInitialContentDraft] = useState("");
   const [analyzingPlacement, setAnalyzingPlacement] = useState(false);
   const [placementHint, setPlacementHint] = useState("");
+  const [batchModalOpen, setBatchModalOpen] = useState(false);
+  const [batchAnalyzing, setBatchAnalyzing] = useState(false);
+  const [batchNotice, setBatchNotice] = useState("");
+  const [batchDrafts, setBatchDrafts] = useState<Array<{
+    sessionId: string;
+    title: string;
+    isMain: boolean;
+    dateAnchor: string;
+    timeLabel: string;
+    reason: string;
+    orderIndex: number;
+  }>>([]);
+  const [batchReorderByTime, setBatchReorderByTime] = useState(true);
   const [draggingSessionId, setDraggingSessionId] = useState<string | null>(null);
   const [dropIndicator, setDropIndicator] = useState<{ sessionId: string; position: "before" | "after" } | null>(null);
   const directoryListRef = useRef<HTMLDivElement>(null);
@@ -134,6 +149,7 @@ export function StoryPaginationManager(props: StoryPaginationManagerProps) {
     setEditingMemorySessionId(null);
     setBranchName("");
     setStoryTimeLabelDraft("");
+    setStoryDateAnchorDraft("");
     setInitialContentDraft("");
     setPlacementHint("");
     setInsertIndexDraft(typeof targetInsertIndex === "number" ? targetInsertIndex : props.sessions.length);
@@ -145,10 +161,81 @@ export function StoryPaginationManager(props: StoryPaginationManagerProps) {
     setEditingMemorySessionId(session.id);
     setBranchName((session.branchId || "main") === "main" ? (session.branchName || "主线剧情") : (session.branchName || "分线剧情"));
     setStoryTimeLabelDraft(session.storyTimeLabel || "");
+    setStoryDateAnchorDraft(session.storyDateAnchor || "");
     setInitialContentDraft("");
     setPlacementHint("");
     setMemorySettingsDraft(resolveStoryMemorySettings(session));
     setBranchModalOpen(true);
+  };
+
+  const openBatchTimeModal = () => {
+    setBatchNotice("");
+    setBatchDrafts(props.sessions.map((session, idx) => {
+      const isMain = (session.branchId || "main") === "main";
+      return {
+        sessionId: session.id,
+        title: isMain ? (session.branchName || "主线剧情") : (session.branchName || `分线 ${idx + 1}`),
+        isMain,
+        dateAnchor: session.storyDateAnchor || "",
+        timeLabel: session.storyTimeLabel || "",
+        reason: "",
+        orderIndex: idx,
+      };
+    }));
+    setBatchModalOpen(true);
+  };
+
+  const handleBatchAnalyzeTimelines = async () => {
+    if (!props.activeCharacterId || batchAnalyzing) return;
+    setBatchAnalyzing(true);
+    setBatchNotice("");
+    try {
+      const results = await analyzeBatchStoryTimelines(props.activeCharacterId, props.sessions);
+      const resultMap = new Map(results.map((item) => [item.sessionId, item]));
+      setBatchDrafts((current) => current.map((draft) => {
+        const hit = resultMap.get(draft.sessionId);
+        if (!hit) return draft;
+        return {
+          ...draft,
+          dateAnchor: hit.suggestedDateAnchor || draft.dateAnchor,
+          timeLabel: hit.suggestedTimeLabel || draft.timeLabel,
+          reason: hit.reason,
+          orderIndex: hit.recommendedOrderIndex,
+        };
+      }));
+      const usedAi = results.some((item) => item.source === "ai");
+      setBatchNotice(usedAi ? "AI 已完成整组章节的时间点与顺序识别，可在下方微调后一键保存。" : "已按正文关键词初步识别时间线索，可在下方手动补充或调整日期。");
+    } catch {
+      setBatchNotice("自动识别失败，你仍可以在下方手动修改每节的故事日期与时间标签。");
+    } finally {
+      setBatchAnalyzing(false);
+    }
+  };
+
+  const applyBatchTimelines = () => {
+    for (const draft of batchDrafts) {
+      const session = props.sessions.find((item) => item.id === draft.sessionId);
+      if (!session) continue;
+      props.onSessionUpdate(draft.sessionId, {
+        storyDateAnchor: draft.dateAnchor.trim() || undefined,
+        storyTimeLabel: draft.timeLabel.trim() || undefined,
+        // 改故事时间戳不改最后聊天活跃时间，避免列表排序错乱
+        updatedAt: session.updatedAt,
+      });
+    }
+    if (batchReorderByTime && batchDrafts.length > 1) {
+      const sortedIds = [...batchDrafts]
+        .sort((a, b) => {
+          if (a.dateAnchor && b.dateAnchor && a.dateAnchor !== b.dateAnchor) {
+            return a.dateAnchor.localeCompare(b.dateAnchor);
+          }
+          if (a.orderIndex !== b.orderIndex) return a.orderIndex - b.orderIndex;
+          return 0;
+        })
+        .map((item) => item.sessionId);
+      props.onSessionsReorder(sortedIds);
+    }
+    setBatchModalOpen(false);
   };
 
   const handleAnalyzePlacement = async () => {
@@ -164,6 +251,9 @@ export function StoryPaginationManager(props: StoryPaginationManagerProps) {
       setInsertIndexDraft(result.recommendedIndex);
       if (result.suggestedTimeLabel && !storyTimeLabelDraft.trim()) {
         setStoryTimeLabelDraft(result.suggestedTimeLabel);
+      }
+      if (result.suggestedDateAnchor && !storyDateAnchorDraft.trim()) {
+        setStoryDateAnchorDraft(result.suggestedDateAnchor);
       }
       const anchor = result.recommendedIndex === 0
         ? "最前面（第 1 节之前）"
@@ -187,10 +277,13 @@ export function StoryPaginationManager(props: StoryPaginationManagerProps) {
       sharedMemoryTypes: [...memorySettingsDraft.sharedMemoryTypes],
     };
     if (editingMemorySessionId) {
+      const existing = props.sessions.find((item) => item.id === editingMemorySessionId);
       props.onSessionUpdate(editingMemorySessionId, {
         branchName: name,
         storyTimeLabel: storyTimeLabelDraft.trim() || undefined,
+        storyDateAnchor: storyDateAnchorDraft.trim() || undefined,
         memorySettings,
+        updatedAt: existing?.updatedAt || new Date().toISOString(),
       });
     } else {
       props.onBranchCreate({
@@ -200,11 +293,13 @@ export function StoryPaginationManager(props: StoryPaginationManagerProps) {
         memorySettings,
         insertIndex: insertIndexDraft,
         storyTimeLabel: storyTimeLabelDraft.trim() || undefined,
+        storyDateAnchor: storyDateAnchorDraft.trim() || undefined,
         initialContent: initialContentDraft.trim() || undefined,
       });
     }
     setBranchName("");
     setStoryTimeLabelDraft("");
+    setStoryDateAnchorDraft("");
     setInitialContentDraft("");
     setPlacementHint("");
     setEditingMemorySessionId(null);
@@ -421,6 +516,7 @@ export function StoryPaginationManager(props: StoryPaginationManagerProps) {
                     {sortLocked ? <LockClosedIcon width={13} /> : <LockOpenIcon width={13} />}
                     {sortLocked ? "已锁定" : "拖动中"}
                   </button>
+                  <button type="button" onClick={openBatchTimeModal}><SparklesIcon width={14} />批量识别/改时间</button>
                   <button type="button" onClick={props.onExportAll}><ArrowDownTrayIcon width={14} />导出全部</button>
                   <button type="button" onClick={() => openNewBranch()}><PlusIcon width={14} />增加分线</button>
                   <button
@@ -454,7 +550,7 @@ export function StoryPaginationManager(props: StoryPaginationManagerProps) {
                   const isSelected = deleteSelection.includes(session.id);
                   const isDragging = draggingSessionId === session.id;
                   const dropPos = dropIndicator?.sessionId === session.id ? dropIndicator.position : undefined;
-                  const timeTagText = session.storyTimeLabel?.trim() || (isMain ? "主线基准" : `时间点 ${index + 1}`);
+                  const timeTagText = [session.storyDateAnchor?.trim(), session.storyTimeLabel?.trim()].filter(Boolean).join(" · ") || (isMain ? "主线基准" : `时间点 ${index + 1}`);
                   return (
                     <div key={session.id} className="story-timeline-item">
                       <div
@@ -578,7 +674,11 @@ export function StoryPaginationManager(props: StoryPaginationManagerProps) {
           <section className="story-dialog" role="dialog" aria-modal="true" aria-label={editingMemorySessionId ? "分线记忆设置" : "增加分线"}>
             <header><strong>{editingMemorySessionId ? "分线记忆设置" : "增加分线 / 插入故事"}</strong><button type="button" onClick={() => { setBranchModalOpen(false); setEditingMemorySessionId(null); }}><XMarkIcon width={16} /></button></header>
             <label className="story-settings-field"><span>{editingMemorySessionId ? "章节名称" : "分线 / 故事名称"}</span><input autoFocus value={branchName} onChange={(event) => setBranchName(event.target.value)} placeholder="例如：雨夜之后 / 五年前的约定" /></label>
-            <label className="story-settings-field"><span>时间线标签（展示在目录左侧时间线上）</span><input value={storyTimeLabelDraft} onChange={(event) => setStoryTimeLabelDraft(event.target.value)} placeholder="例如：三年前 · 初雪夜" /></label>
+            <label className="story-settings-field">
+              <span>故事日期锚点（可随时修改，仅影响记忆识别与时间线隔离）</span>
+              <input type="date" value={storyDateAnchorDraft} onChange={(event) => setStoryDateAnchorDraft(event.target.value)} />
+            </label>
+            <label className="story-settings-field"><span>时间线标签（展示在目录左侧时间线上）</span><input value={storyTimeLabelDraft} onChange={(event) => setStoryTimeLabelDraft(event.target.value)} placeholder="例如：三年前 · 初雪夜 / 11.28 雨夜" /></label>
             {!editingMemorySessionId ? (
               <div className="story-timeline-insert-box">
                 <label className="story-settings-field">
@@ -611,52 +711,120 @@ export function StoryPaginationManager(props: StoryPaginationManagerProps) {
             <p className="story-settings-note">下面每个开关独立生效。关闭读取不会清空本分线聊天历史；关闭写入只影响之后产生的新记忆，不删除旧数据。</p>
             <div className="story-memory-settings-list">
               {([
-                ["readCoreMemory", "读取角色核心记忆", "允许读取角色核心设定/记忆。"],
-                ["readLongTermMemory", "读取角色长期记忆", "允许检索角色长期记忆库。"],
+                ["timelineAutoIsolate", "按时间线自动承接与隔离（推荐）", "自动读取目录中排在前面的章节作为前情，并屏蔽排在后面的章节、未来长期/核心记忆以及锚点日期之后的消息。"],
+                ["readCoreMemory", "读取角色核心记忆", "允许读取角色核心设定/记忆（开启上方隔离时会自动过滤未来部分）。"],
+                ["readLongTermMemory", "读取角色长期记忆", "允许检索角色长期记忆库（开启上方隔离时会自动过滤未来部分）。"],
                 ["readPublicShortTermMemory", "读取公共短期记忆", "允许读取公共短期事件时间线。"],
                 ["readOtherAppsMemory", "读取其他 APP 相关记忆", "允许读取线上聊天、动态等其他功能产生的相关上下文。"],
-                ["readOtherBranchMemory", "读取指定其他分线", "只读取下方勾选且对方允许共享的分线摘要。"],
                 ["writePublicShortTermMemory", "写入公共短期记忆", "将本分线新剧情事件加入公共短期时间线。"],
                 ["writeLongTermMemory", "允许触发长期记忆总结", "本分线新事件可触发角色级长期记忆总结。"],
                 ["writeCoreMemory", "允许更新核心记忆", "允许角色级核心记忆流程处理相关事件。"],
-                ["writeBranchMemory", "保存本分线专属记忆", "保存并在授权时供其他分线读取本分线摘要。"],
-                ["allowOtherBranchesRead", "允许其他分线读取本分线", "对方还需在自己的设置里选择本分线。"],
+                ["writeBranchMemory", "保存本分线专属记忆", "供后续章节自动承接前情，或授权给其他分线读取。"],
+                ["allowOtherBranchesRead", "允许作为前情被其他章节读取", "开启后后续章节才能自动读取本节摘要。"],
               ] as const).map(([key, title, detail]) => (
                 <label className="story-settings-toggle-row" key={key}>
                   <span><strong>{title}</strong><small>{detail}</small></span>
-                  <input type="checkbox" checked={memorySettingsDraft[key]} onChange={(event) => setMemorySettingsDraft((current) => ({ ...current, [key]: event.target.checked }))} />
+                  <input type="checkbox" checked={memorySettingsDraft[key] !== false} onChange={(event) => setMemorySettingsDraft((current) => ({ ...current, [key]: event.target.checked }))} />
                 </label>
               ))}
             </div>
-            <div className="story-memory-branch-picker">
-              <strong>允许本分线读取哪些分线</strong>
-              <small>双向授权不是自动互通：对方分线也必须允许共享。</small>
-              {props.sessions.filter((session) => session.id !== editingMemorySessionId).map((session) => (
-                <label key={session.id}>
-                  <input type="checkbox" checked={memorySettingsDraft.readableBranchIds.includes(session.id)} onChange={(event) => setMemorySettingsDraft((current) => ({
-                    ...current,
-                    readableBranchIds: event.target.checked ? [...new Set([...current.readableBranchIds, session.id])] : current.readableBranchIds.filter((id) => id !== session.id),
-                  }))} />
-                  <span>{session.branchName || "未命名分线"}</span>
-                </label>
-              ))}
-              <strong>允许共享的记忆类型</strong>
-              {([
-                ["branch", "本分线摘要"],
-                ["public_short_term", "公共短期记忆"],
-                ["long_term", "长期记忆"],
-                ["core", "核心记忆"],
-              ] as const).map(([key, title]) => (
-                <label key={key}>
-                  <input type="checkbox" checked={memorySettingsDraft.sharedMemoryTypes.includes(key)} onChange={(event) => setMemorySettingsDraft((current) => ({
-                    ...current,
-                    sharedMemoryTypes: event.target.checked ? [...new Set([...current.sharedMemoryTypes, key])] : current.sharedMemoryTypes.filter((item) => item !== key),
-                  }))} />
-                  <span>{title}</span>
-                </label>
-              ))}
-            </div>
+            <details className="story-memory-branch-picker">
+              <summary style={{ cursor: "pointer", fontSize: 12, fontWeight: 600 }}>高级：手动额外指定读取分线（一般不用管）</summary>
+              <small>开启上方「按时间线自动承接与隔离」后，已会自动读取排在前面的所有章节；仅当你想额外跨过时间线读取某条平行分线时，才需要在这里勾选。</small>
+              <label className="story-settings-toggle-row" style={{ marginTop: 6 }}>
+                <span><strong>额外读取手动指定分线</strong><small>同时满足对方允许共享才生效</small></span>
+                <input type="checkbox" checked={memorySettingsDraft.readOtherBranchMemory} onChange={(event) => setMemorySettingsDraft((current) => ({ ...current, readOtherBranchMemory: event.target.checked }))} />
+              </label>
+              {memorySettingsDraft.readOtherBranchMemory ? (
+                <>
+                  {props.sessions.filter((session) => session.id !== editingMemorySessionId).map((session) => (
+                    <label key={session.id}>
+                      <input type="checkbox" checked={memorySettingsDraft.readableBranchIds.includes(session.id)} onChange={(event) => setMemorySettingsDraft((current) => ({
+                        ...current,
+                        readableBranchIds: event.target.checked ? [...new Set([...current.readableBranchIds, session.id])] : current.readableBranchIds.filter((id) => id !== session.id),
+                      }))} />
+                      <span>{session.branchName || "未命名分线"}</span>
+                    </label>
+                  ))}
+                  <strong>允许共享的记忆类型</strong>
+                  {([
+                    ["branch", "本分线摘要"],
+                    ["public_short_term", "公共短期记忆"],
+                    ["long_term", "长期记忆"],
+                    ["core", "核心记忆"],
+                  ] as const).map(([key, title]) => (
+                    <label key={key}>
+                      <input type="checkbox" checked={memorySettingsDraft.sharedMemoryTypes.includes(key)} onChange={(event) => setMemorySettingsDraft((current) => ({
+                        ...current,
+                        sharedMemoryTypes: event.target.checked ? [...new Set([...current.sharedMemoryTypes, key])] : current.sharedMemoryTypes.filter((item) => item !== key),
+                      }))} />
+                      <span>{title}</span>
+                    </label>
+                  ))}
+                </>
+              ) : null}
+            </details>
             <footer><button type="button" onClick={() => { setBranchModalOpen(false); setEditingMemorySessionId(null); }}>取消</button><button type="button" className="story-settings-primary" disabled={!branchName.trim()} onClick={createBranch}>{editingMemorySessionId ? "保存设置" : "创建分线"}</button></footer>
+          </section>
+        </div>
+      ) : null}
+
+      {batchModalOpen ? (
+        <div className="story-dialog-backdrop" role="presentation" onMouseDown={(event) => {
+          if (event.target === event.currentTarget && !batchAnalyzing) setBatchModalOpen(false);
+        }}>
+          <section className="story-dialog" role="dialog" aria-modal="true" aria-label="批量识别与修改故事时间戳">
+            <header><strong>批量识别 / 修改故事时间</strong><button type="button" disabled={batchAnalyzing} onClick={() => setBatchModalOpen(false)}><XMarkIcon width={16} /></button></header>
+            <p className="story-settings-note">只调整故事发生日期与时间线阶段，不会改动已写好的剧情正文。之后随时都能回来改时间；记忆总结与第 N 节前序过滤会自动按新时间生效。</p>
+            <div className="story-timeline-analyze-row" style={{ marginTop: 10 }}>
+              <button type="button" className="story-timeline-analyze-btn" disabled={batchAnalyzing || !batchDrafts.length} onClick={() => { void handleBatchAnalyzeTimelines(); }}>
+                <SparklesIcon width={13} />
+                {batchAnalyzing ? "正在通读章节识别时间…" : "一键识别所有章节时间点与顺序"}
+              </button>
+            </div>
+            {batchNotice ? <p className="story-timeline-analyze-hint">{batchNotice}</p> : null}
+            <div className="story-memory-settings-list" style={{ marginTop: 12 }}>
+              {batchDrafts.map((draft, idx) => (
+                <div key={draft.sessionId} className="story-batch-time-card">
+                  <div className="story-batch-time-head">
+                    <strong>第 {idx + 1} 节 · {draft.title}</strong>
+                    {draft.reason ? <small>{draft.reason}</small> : null}
+                  </div>
+                  <div className="story-batch-time-inputs">
+                    <label>
+                      <span>故事日期</span>
+                      <input
+                        type="date"
+                        value={draft.dateAnchor}
+                        onChange={(event) => {
+                          const val = event.target.value;
+                          setBatchDrafts((list) => list.map((item) => item.sessionId === draft.sessionId ? { ...item, dateAnchor: val } : item));
+                        }}
+                      />
+                    </label>
+                    <label>
+                      <span>时间标签</span>
+                      <input
+                        value={draft.timeLabel}
+                        placeholder="如：11.28 雨夜 / 三年前"
+                        onChange={(event) => {
+                          const val = event.target.value;
+                          setBatchDrafts((list) => list.map((item) => item.sessionId === draft.sessionId ? { ...item, timeLabel: val } : item));
+                        }}
+                      />
+                    </label>
+                  </div>
+                </div>
+              ))}
+            </div>
+            <label className="story-settings-toggle-row" style={{ marginTop: 10 }}>
+              <span><strong>保存时按时间自动重排目录顺序</strong><small>取消勾选则只改时间戳，保持当前章节顺序</small></span>
+              <input type="checkbox" checked={batchReorderByTime} onChange={(event) => setBatchReorderByTime(event.target.checked)} />
+            </label>
+            <footer>
+              <button type="button" disabled={batchAnalyzing} onClick={() => setBatchModalOpen(false)}>取消</button>
+              <button type="button" className="story-settings-primary" disabled={batchAnalyzing} onClick={applyBatchTimelines}>批量保存时间</button>
+            </footer>
           </section>
         </div>
       ) : null}

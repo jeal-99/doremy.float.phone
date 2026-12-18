@@ -279,12 +279,44 @@ async function buildStoryPromptMessages(
     ? { ...resolveStoryMemorySettings(), ...storyMemory.memorySettings }
     : resolveStoryMemorySettings({ independentStory: storyMemory?.independent });
   // 分线自己的完整聊天历史始终进入上下文；各开关只控制外部记忆来源。
+  // ── 按剧情目录时间线与故事日期锚点自动过滤前序/未来记忆 ──
+  const timelineSessions = storyMemory?.ownerId
+    ? loadStorySessionsForOwner(storyMemory.ownerType || "single", storyMemory.ownerId)
+    : [];
+  const currentTimelineIdx = storyMemory?.sessionId
+    ? timelineSessions.findIndex((session) => session.id === storyMemory.sessionId)
+    : -1;
+  const currentStorySession = currentTimelineIdx >= 0 ? timelineSessions[currentTimelineIdx] : undefined;
+  const timelineAutoIsolate = memorySettings.timelineAutoIsolate !== false && currentTimelineIdx >= 0;
+  // 排在当前节前面的章节（第 1..N-1 节）视为“已发生的前序故事”，排在当前节及之后的视为“未来/平行章节”。
+  const priorSessions = timelineAutoIsolate ? timelineSessions.slice(0, currentTimelineIdx) : [];
+  const futureSessionIds = new Set(
+    timelineAutoIsolate ? timelineSessions.slice(currentTimelineIdx + 1).map((session) => session.id) : [],
+  );
+  const priorSessionIds = priorSessions.map((session) => session.id);
+
+  // 若当前章节设置了故事日期锚点（如 2024-11-28），则把该日期当天 23:59:59 作为其他 APP（如聊天）与长期记忆的截止线；
+  // 没设日期锚点但排在前面有未来章节时，取最早未来章节的创建时间/消息时间作为时间上限防剧透。
+  const parseAnchorCutoffIso = (anchor?: string): string | undefined => {
+    const trimmed = anchor?.trim();
+    if (!trimmed) return undefined;
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+      const endOfDay = new Date(`${trimmed}T23:59:59.999`);
+      return Number.isFinite(endOfDay.getTime()) ? endOfDay.toISOString() : undefined;
+    }
+    const parsed = new Date(trimmed);
+    return Number.isFinite(parsed.getTime()) ? parsed.toISOString() : undefined;
+  };
+  const anchorCutoffIso = parseAnchorCutoffIso(currentStorySession?.storyDateAnchor);
+
   const usePublicShortTerm = memorySettings.readPublicShortTermMemory || memorySettings.readOtherAppsMemory;
   const context = usePublicShortTerm
     ? prepareShortTermContext(characterId, "story", {
       userName: userIdentity?.name ?? "用户",
       history: historyMessages,
       afterTimestamp: !storyMemory?.memorySettings && storyMemory?.inheritRecentMemory === false ? storyMemory.startedAt : undefined,
+      beforeTimestamp: timelineAutoIsolate ? anchorCutoffIso : undefined,
+      allowedStorySessionIds: timelineAutoIsolate ? priorSessionIds : undefined,
       includeOtherApps: memorySettings.readOtherAppsMemory,
       includeStoryPublic: memorySettings.readPublicShortTermMemory,
     })
@@ -307,34 +339,97 @@ async function buildStoryPromptMessages(
       : Promise.resolve(null),
   ]);
 
-  // 分线间共享必须同时满足“本分线允许读取”与“来源分线允许被读取”，并按 session id 精确授权。
+  if (timelineAutoIsolate) {
+    const storySessionById = new Map(timelineSessions.map((session) => [session.id, session]));
+    const isAllowedMemoryEntry = (entry: { createdAt?: string; metadata?: Record<string, unknown> }) => {
+      const sourceIds = Array.isArray(entry.metadata?.sourceSessionIds)
+        ? entry.metadata.sourceSessionIds.map(String)
+        : [];
+      // 只要该记忆总结中包含当前节或未来章节的内容，就在写当前节时整条屏蔽，避免剧透后续发展。
+      if (sourceIds.some((id) => id === storyMemory?.sessionId || futureSessionIds.has(id))) {
+        return false;
+      }
+      // 如果这条记忆专门来自排在当前节前面的章节，则即使后来才总结，也放行。
+      const fromPriorStory = sourceIds.length > 0 && sourceIds.every((id) => {
+        const idx = timelineSessions.findIndex((session) => session.id === id);
+        return idx >= 0 && idx < currentTimelineIdx;
+      });
+      if (fromPriorStory) return true;
+      // 若当前章节设置了故事日期锚点，则屏蔽锚点日期之后才产生的非前序剧情记忆（如未来日期的聊天总结）。
+      if (anchorCutoffIso && entry.createdAt && entry.createdAt > anchorCutoffIso) {
+        // 例外：如果条目的故事日期锚点早于当前锚点，也不应屏蔽；目前由 sourceIds 已判断前序剧情。
+        const hasAnyPriorSession = sourceIds.some((id) => {
+          const s = storySessionById.get(id);
+          const sAnchor = parseAnchorCutoffIso(s?.storyDateAnchor);
+          return Boolean(sAnchor && sAnchor <= anchorCutoffIso);
+        });
+        if (!hasAnyPriorSession) return false;
+      }
+      return true;
+    };
+    if (memories) memories = memories.filter(isAllowedMemoryEntry);
+    if (coreMemories) coreMemories = coreMemories.filter(isAllowedMemoryEntry);
+  }
+
+  // 自动前序剧情 + 用户手动指定的其他分线（两者去重合并，不再要求手动两头互勾才能读前几节）。
   let sharedBranchContext = "";
+  const collectSessions: Array<{ session: (typeof timelineSessions)[number]; autoPrior: boolean }> = [];
+  const seenCollectIds = new Set<string>();
+  if (timelineAutoIsolate) {
+    for (const prior of priorSessions) {
+      if (!seenCollectIds.has(prior.id)) {
+        seenCollectIds.add(prior.id);
+        collectSessions.push({ session: prior, autoPrior: true });
+      }
+    }
+  }
   if (memorySettings.readOtherBranchMemory && storyMemory?.sessionId && storyMemory.ownerId) {
     const allowedIds = new Set(memorySettings.readableBranchIds || []);
     const siblingSessions = loadStorySessionsForOwner(storyMemory.ownerType || "single", storyMemory.ownerId)
-      .filter((session) => session.id !== storyMemory.sessionId && allowedIds.has(session.id));
-    const snippets: string[] = [];
+      .filter((session) => session.id !== storyMemory.sessionId && allowedIds.has(session.id) && !futureSessionIds.has(session.id));
     for (const sibling of siblingSessions) {
-      const siblingSettings = resolveStoryMemorySettings(sibling);
-      if (!siblingSettings.allowOtherBranchesRead) continue;
-      const label = sibling.branchName || "未命名分线";
+      if (!seenCollectIds.has(sibling.id)) {
+        seenCollectIds.add(sibling.id);
+        collectSessions.push({ session: sibling, autoPrior: false });
+      }
+    }
+  }
 
-      if (siblingSettings.sharedMemoryTypes.includes("branch") && siblingSettings.writeBranchMemory) {
-        const branchSummary = loadStoryMessages(sibling.id)
-          .filter((message) => message.role === "assistant" && Boolean(
-            message.branchMemorySummary !== undefined
-              ? message.branchMemorySummary
-              : sibling.memorySettings?.writeBranchMemory !== false ? message.storySummary : "",
-          ))
-          .slice(-12)
-          .map((message) => (message.branchMemorySummary !== undefined
-            ? message.branchMemorySummary
-            : sibling.memorySettings?.writeBranchMemory !== false ? message.storySummary : "")?.trim())
-          .filter((value): value is string => Boolean(value));
-        if (branchSummary.length) snippets.push(`【分线摘要：${label}】\n${branchSummary.join("\n")}`);
+  if (collectSessions.length > 0) {
+    const snippets: string[] = [];
+    for (const { session: sibling, autoPrior } of collectSessions) {
+      const siblingSettings = resolveStoryMemorySettings(sibling);
+      // 自动时间线模式下只跳过明确关闭共享的；手选模式照旧要求双方勾选。
+      if (!autoPrior && !siblingSettings.allowOtherBranchesRead) continue;
+      if (autoPrior && siblingSettings.allowOtherBranchesRead === false) continue;
+      const baseLabel = (sibling.branchId || "main") === "main"
+        ? (sibling.branchName?.trim() || "主线剧情")
+        : (sibling.branchName?.trim() || "未命名分线");
+      const timeTag = [sibling.storyDateAnchor?.trim(), sibling.storyTimeLabel?.trim()].filter(Boolean).join(" · ");
+      const label = timeTag ? `${baseLabel}（${timeTag}）` : baseLabel;
+
+      const shouldReadBranch = autoPrior
+        ? (siblingSettings.writeBranchMemory || siblingSettings.writePublicShortTermMemory)
+        : (siblingSettings.sharedMemoryTypes.includes("branch") && siblingSettings.writeBranchMemory);
+      if (shouldReadBranch) {
+        const msgs = loadStoryMessages(sibling.id).filter((message) => message.role === "assistant");
+        const branchSummary = msgs
+          .map((message) => {
+            const explicitBranch = message.branchMemorySummary?.trim();
+            const fallbackSummary = message.storySummary?.trim();
+            return explicitBranch || fallbackSummary || "";
+          })
+          .filter(Boolean)
+          .slice(-12);
+        // 如果这节还没有提取 <summary>（比如是粘贴导入的文章），回退取正文前 260 字作前情摘要，保证“第 3 节能读到第 1、2 节”。
+        const fallbackExcerpt = branchSummary.length === 0 && msgs.length > 0
+          ? msgs.slice(-2).map((m) => stripMarkupForTimelineAnalysis(m.rawContent).slice(0, 260)).filter(Boolean)
+          : [];
+        const finalSummary = branchSummary.length ? branchSummary : fallbackExcerpt;
+        if (finalSummary.length) snippets.push(`【${autoPrior ? "前序剧情" : "分线摘要"}：${label}】\n${finalSummary.join("\n")}`);
       }
 
-      if (siblingSettings.sharedMemoryTypes.includes("public_short_term") && siblingSettings.writePublicShortTermMemory) {
+      if (!autoPrior && siblingSettings.sharedMemoryTypes.includes("public_short_term") && siblingSettings.writePublicShortTermMemory) {
         const publicSummary = loadStoryMessages(sibling.id)
           .filter((message) => message.role === "assistant" && Boolean(message.storySummary))
           .slice(-12)
@@ -347,11 +442,11 @@ async function buildStoryPromptMessages(
         const ids = Array.isArray(entry.metadata?.sourceSessionIds) ? entry.metadata?.sourceSessionIds.map(String) : [];
         return ids.length === 1 && ids[0] === sibling.id;
       };
-      if (siblingSettings.sharedMemoryTypes.includes("long_term") && siblingSettings.writeLongTermMemory) {
+      if (!autoPrior && siblingSettings.sharedMemoryTypes.includes("long_term") && siblingSettings.writeLongTermMemory) {
         const entries = (await loadMemoryEntriesByType(characterId, "long_term")).filter(belongsExclusivelyToSibling);
         if (entries.length) snippets.push(`【分线长期记忆：${label}】\n${entries.slice(-8).map((entry) => entry.content).join("\n")}`);
       }
-      if (siblingSettings.sharedMemoryTypes.includes("core") && siblingSettings.writeCoreMemory) {
+      if (!autoPrior && siblingSettings.sharedMemoryTypes.includes("core") && siblingSettings.writeCoreMemory) {
         const entries = (await loadMemoryEntriesByType(characterId, "core")).filter(belongsExclusivelyToSibling);
         if (entries.length) snippets.push(`【分线核心记忆：${label}】\n${entries.slice(-8).map((entry) => entry.content).join("\n")}`);
       }
@@ -394,8 +489,18 @@ async function buildStoryPromptMessages(
       content: `# 多人见面剧情\n当前场景共有以下角色：\n${roster}\n请让每个角色保持各自人设、称呼和行动逻辑，按场景自然分配对白与反应；不要把多人合并成同一个说话者，也不要代替用户决定行动。`,
     });
   }
+  if (currentStorySession && (currentStorySession.storyDateAnchor?.trim() || currentStorySession.storyTimeLabel?.trim())) {
+    const anchorInfo = [
+      currentStorySession.storyDateAnchor?.trim() ? `故事发生日期：${currentStorySession.storyDateAnchor.trim()}` : "",
+      currentStorySession.storyTimeLabel?.trim() ? `时间线阶段：${currentStorySession.storyTimeLabel.trim()}` : "",
+    ].filter(Boolean).join("；");
+    messages.push({
+      role: "system",
+      content: `# 当前章节时间锚点\n当前剧情处于「${anchorInfo}」。请严格以该时间点与角色当时的关系状态推进描写；切勿引用该时间点之后才发生的未来事件或记忆。`,
+    });
+  }
   if (sharedBranchContext.trim()) {
-    messages.push({ role: "system", content: `# 获准读取的其他剧情分线记忆\n以下仅为用户明确选择且对方允许共享的分线摘要；不得把它们当作当前分线已经亲历的事实：\n${sharedBranchContext}` });
+    messages.push({ role: "system", content: `# 前序剧情与获准共享的分线记忆\n以下是按剧情时间线位于当前章节之前的故事摘要，或获准共享的分线摘要；可作为人物已有经历与伏笔承接，不要把未发生或平行分线里的细节当作当前正在发生的对话：\n${sharedBranchContext}` });
   }
   if (!memorySettings.readCoreMemory && !memorySettings.readLongTermMemory && !memorySettings.readPublicShortTermMemory && !sharedBranchContext) {
     messages.push({ role: "system", content: "# 分线记忆隔离\n本分线不读取角色公共核心、长期或短期记忆；只根据角色设定与本分线自身聊天历史继续。" });
@@ -469,6 +574,8 @@ export type StoryTimelinePlacementRecommendation = {
   recommendedIndex: number;
   /** 从文章/剧情标题或正文提取的建议时间线标签（如「三年前 · 初雪」）。 */
   suggestedTimeLabel: string;
+  /** 从内容识别出的可选故事日期锚点（YYYY-MM-DD，无法确定具体日期则为空）。 */
+  suggestedDateAnchor?: string;
   /** 识别理由说明。 */
   reason: string;
   /** 识别方式：ai 或 rule。 */
@@ -490,6 +597,148 @@ function inferTimeLabelByRules(title: string, content: string): string {
     return explicitMatch[1].replace(/\s+/g, " ").trim().slice(0, 24);
   }
   return "";
+}
+
+function inferDateAnchorByRules(title: string, content: string, fallbackCreatedAt?: string): string {
+  const combined = `${title}\n${content}`;
+  const full = combined.match(/(\d{4})[-/.年]\s*(\d{1,2})[-/.月]\s*(\d{1,2})\s*日?/);
+  if (full) {
+    const y = full[1];
+    const m = full[2].padStart(2, "0");
+    const d = full[3].padStart(2, "0");
+    return `${y}-${m}-${d}`;
+  }
+  const md = combined.match(/(?:^|[^\d])(\d{1,2})[.月/](\d{1,2})(?:日|号)?(?=$|[^\d])/);
+  if (md) {
+    const month = Number(md[1]);
+    const day = Number(md[2]);
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      const refYear = fallbackCreatedAt ? new Date(fallbackCreatedAt).getFullYear() : new Date().getFullYear();
+      const year = Number.isFinite(refYear) && refYear > 1900 ? refYear : new Date().getFullYear();
+      return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+    }
+  }
+  return "";
+}
+
+export type BatchStoryTimelineStampResult = {
+  sessionId: string;
+  suggestedDateAnchor: string;
+  suggestedTimeLabel: string;
+  recommendedOrderIndex: number;
+  reason: string;
+  source: "ai" | "rule";
+};
+
+/**
+ * 批量识别已有多个剧情章节的故事时间线：
+ * 结合标题、正文前几段与已有标签，一次性推断每节的建议时间标签、日期锚点与先后顺序。
+ */
+export async function analyzeBatchStoryTimelines(
+  characterId: string,
+  sessions: Array<{
+    id: string;
+    branchId?: string;
+    branchName?: string;
+    storyTimeLabel?: string;
+    storyDateAnchor?: string;
+    createdAt?: string;
+    lastMessagePreview?: string;
+  }>,
+): Promise<BatchStoryTimelineStampResult[]> {
+  if (!sessions.length) return [];
+
+  const sessionSummaries = sessions.map((session, idx) => {
+    const msgs = loadStoryMessages(session.id);
+    const title = (session.branchId || "main") === "main"
+      ? (session.branchName?.trim() || "主线剧情")
+      : (session.branchName?.trim() || `分线 ${idx + 1}`);
+    const bodyExcerpt = msgs
+      .slice(0, 4)
+      .map((msg) => stripMarkupForTimelineAnalysis(msg.rawContent))
+      .filter(Boolean)
+      .join(" / ")
+      .slice(0, 420) || session.lastMessagePreview || "（暂无正文）";
+    const ruleLabel = session.storyTimeLabel?.trim() || inferTimeLabelByRules(title, bodyExcerpt);
+    const ruleDate = session.storyDateAnchor?.trim() || inferDateAnchorByRules(title, bodyExcerpt, session.createdAt);
+    return {
+      session,
+      idx,
+      title,
+      bodyExcerpt,
+      ruleLabel,
+      ruleDate,
+    };
+  });
+
+  try {
+    const { apiConfig, preset, regexes } = resolveStoryConfigs(characterId);
+    const catalogText = sessionSummaries.map((item) => [
+      `[${item.idx}] id=${item.session.id}`,
+      `名称=${item.title}`,
+      item.session.storyDateAnchor ? `现有日期=${item.session.storyDateAnchor}` : "",
+      item.session.storyTimeLabel ? `现有标签=${item.session.storyTimeLabel}` : "",
+      `正文摘录=${item.bodyExcerpt}`,
+    ].filter(Boolean).join("｜")).join("\n");
+
+    const prompt = `你是一个剧情时间线整理助手。下面列出同一角色名下的 ${sessions.length} 个剧情章节，请根据正文与标题判断每个章节各自发生的时间点与先后顺序。\n\n章节列表：\n${catalogText}\n\n请只输出一个 JSON 数组（不要 markdown 代码块），每个元素对应一个章节：\n[{"id":"章节id","dateAnchor":"YYYY-MM-DD格式日期（若文中只有月日如11.28可补全合理年份；实在无法判断具体日期填空字符串）","timeLabel":"简短时间阶段标签，不超过14字，如：三年前·初雪 / 11月28日·雨夜","orderIndex":从早到晚的排序序号(0起始整数),"reason":"不超过25字说明"}]`;
+
+    const raw = await sendLLMRequest(
+      apiConfig,
+      preset,
+      [{ role: "user", content: prompt }],
+      regexes,
+      { characterName: "时间线助手", userName: "用户" },
+      { skipOutputRegex: true, appId: "story", appTags: ["story", "timeline_batch_analyze"] },
+    );
+
+    const arrMatch = raw.match(/\[[\s\S]*\]/);
+    if (arrMatch) {
+      const parsed = JSON.parse(arrMatch[0]) as Array<{
+        id?: unknown;
+        dateAnchor?: unknown;
+        timeLabel?: unknown;
+        orderIndex?: unknown;
+        reason?: unknown;
+      }>;
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        const byId = new Map(parsed.map((row) => [String(row.id ?? ""), row]));
+        return sessionSummaries.map((item) => {
+          const hit = byId.get(item.session.id);
+          const dateStr = typeof hit?.dateAnchor === "string" && /^\d{4}-\d{2}-\d{2}$/.test(hit.dateAnchor.trim())
+            ? hit.dateAnchor.trim()
+            : item.ruleDate;
+          const labelStr = typeof hit?.timeLabel === "string" && hit.timeLabel.trim()
+            ? hit.timeLabel.trim().slice(0, 24)
+            : (item.ruleLabel || (dateStr ? dateStr : `时间点 ${item.idx + 1}`));
+          const orderNum = Number(hit?.orderIndex);
+          const recommendedOrderIndex = Number.isFinite(orderNum) ? Math.max(0, Math.trunc(orderNum)) : item.idx;
+          const reason = typeof hit?.reason === "string" && hit.reason.trim()
+            ? hit.reason.trim().slice(0, 60)
+            : "已根据章节正文自动识别时间线索";
+          return {
+            sessionId: item.session.id,
+            suggestedDateAnchor: dateStr,
+            suggestedTimeLabel: labelStr,
+            recommendedOrderIndex,
+            reason,
+            source: "ai",
+          };
+        });
+      }
+    }
+  } catch {
+    // AI 不可用时无缝回落规则推断
+  }
+
+  return sessionSummaries.map((item) => ({
+    sessionId: item.session.id,
+    suggestedDateAnchor: item.ruleDate,
+    suggestedTimeLabel: item.ruleLabel || (item.ruleDate ? item.ruleDate : `时间点 ${item.idx + 1}`),
+    recommendedOrderIndex: item.idx,
+    reason: item.ruleDate || item.ruleLabel ? "已按正文时间关键词识别" : "未发现明确日期词，可手动微调",
+    source: "rule",
+  }));
 }
 
 /** 根据文章内容与已有主线/分线目录，识别合适的放置时间线位置与时间标签。 */
@@ -535,7 +784,7 @@ export async function analyzeStoryTimelinePlacement(
       return `[位置 ${idx}] ${name}｜${timeTag}｜摘要：${snippet}`;
     }).join("\n");
 
-    const prompt = `你是一个剧情时间线编辑助手。请阅读「待插入故事内容」以及「当前故事目录（按时间线从早到晚排列）」，判断新故事按剧情发生的时间先后应该放在第几个位置。\n\n当前目录（索引 0 到 ${existing.length - 1}，共 ${existing.length} 节）：\n${directoryDesc}\n\n待插入故事标题：${titleText}\n待插入故事内容：\n${cleanedBody || "（仅提供了标题）"}\n\n请只输出一行合法 JSON（不要 markdown 代码块），格式如下：\n{"insertIndex": 整数(0到${existing.length}之间，0表示放在最前面，${existing.length}表示放在最后面), "timeLabel": "从内容提炼的简短时间标签（不超过14字，例如：三年前·初雪 / 相遇后·夏夜）", "reason": "不超过40字的判断依据"}`;
+    const prompt = `你是一个剧情时间线编辑助手。请阅读「待插入故事内容」以及「当前故事目录（按时间线从早到晚排列）」，判断新故事按剧情发生的时间先后应该放在第几个位置。\n\n当前目录（索引 0 到 ${existing.length - 1}，共 ${existing.length} 节）：\n${directoryDesc}\n\n待插入故事标题：${titleText}\n待插入故事内容：\n${cleanedBody || "（仅提供了标题）"}\n\n请只输出一行合法 JSON（不要 markdown 代码块），格式如下：\n{"insertIndex": 整数(0到${existing.length}之间，0表示放在最前面，${existing.length}表示放在最后面), "dateAnchor": "YYYY-MM-DD格式日期（若文中只有月日可补全合理年份，无明确日期填空字符串）", "timeLabel": "从内容提炼的简短时间标签（不超过14字，例如：三年前·初雪 / 相遇后·夏夜）", "reason": "不超过40字的判断依据"}`;
 
     const raw = await sendLLMRequest(
       apiConfig,
@@ -548,11 +797,14 @@ export async function analyzeStoryTimelinePlacement(
 
     const jsonMatch = raw.match(/\{[\s\S]*\}/);
     if (jsonMatch) {
-      const parsed = JSON.parse(jsonMatch[0]) as { insertIndex?: unknown; timeLabel?: unknown; reason?: unknown };
+      const parsed = JSON.parse(jsonMatch[0]) as { insertIndex?: unknown; dateAnchor?: unknown; timeLabel?: unknown; reason?: unknown };
       const idxRaw = Number(parsed.insertIndex);
       const recommendedIndex = Number.isFinite(idxRaw)
         ? Math.max(0, Math.min(existing.length, Math.trunc(idxRaw)))
         : existing.length;
+      const suggestedDateAnchor = typeof parsed.dateAnchor === "string" && /^\d{4}-\d{2}-\d{2}$/.test(parsed.dateAnchor.trim())
+        ? parsed.dateAnchor.trim()
+        : inferDateAnchorByRules(params.articleTitle, params.articleContent);
       const suggestedTimeLabel = typeof parsed.timeLabel === "string" && parsed.timeLabel.trim()
         ? parsed.timeLabel.trim().slice(0, 24)
         : fallbackLabel;
@@ -562,6 +814,7 @@ export async function analyzeStoryTimelinePlacement(
       return {
         recommendedIndex,
         suggestedTimeLabel,
+        suggestedDateAnchor,
         reason,
         source: "ai",
       };

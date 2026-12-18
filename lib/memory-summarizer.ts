@@ -107,10 +107,18 @@ export async function runSummarizationPipeline(
         ) ?? undefined;
     // 长期总结来源独立于短期提示词来源开关；关闭短期注入不应阻止重要经历进入长期记忆。
     // 心意手作等纯操作流水例外：它们只走短期时间线，不参与长期总结。
-    const allEntries = filterTimelineByAllowedSources(
+    const rawEntries = filterTimelineByAllowedSources(
         loadNativeTimeline(characterId, { ...(afterTimestamp ? { afterTimestamp } : {}), memoryTarget: options?.writeLongTermMemory === false ? "core" : "long_term" }),
         config.longTermAllowedSources ?? config.shortTermAllowedSources,
     ).filter(entry => !isShortTermOnlyCustomAppEntry(entry) && entry.sourceDetail !== "life_shared_event");
+    // 当同一次长期总结同时包含「线上私聊/群聊」与「剧情」时，把两条通道按类型归组后再按时间排，
+    // 防止在“聊天一句 → 写一段过去剧情”的创作顺序下交错穿插，诱导总结模型强行写成前后连续因果。
+    const allEntries = rawEntries.some(e => e.sourceApp === "story") && rawEntries.some(e => e.sourceApp === "chat")
+        ? [
+            ...rawEntries.filter(e => e.sourceApp !== "story"),
+            ...rawEntries.filter(e => e.sourceApp === "story"),
+        ]
+        : rawEntries;
 
     if (allEntries.length < 4) {
         if (!options?.force) resetEventCounter(characterId);
@@ -124,11 +132,15 @@ export async function runSummarizationPipeline(
 
     // Use user-editable prompt template from config, with placeholder substitution
     const promptTemplate = config.summarizationPrompt?.trim() || DEFAULT_SUMMARIZATION_PROMPT;
+    const hasTimelineStoryNotice = /故事日期|故事时间|剧情分线|剧情章节/.test(eventsText);
+    const timelineOrderGuard = hasTimelineStoryNotice
+        ? `\n\n[时间线防混淆提醒]\n记录中的“剧情章节/分线”条目所带时钟时间戳仅为创作生成时间，不代表故事发生在同一时间轴的线上聊天之后。总结时若其中标有“故事日期/故事时间”或属于过往回忆/平行剧情，请明确按各自背景（如“昔日往事”“某次线上聊天”）分开叙述，禁止编造“在发完某条消息后紧接着经历了该剧情”的错误先后顺序。`
+        : "";
     const summaryPrompt = promptTemplate
         .replace(/\{\{char\}\}/gi, characterName)
         .replace(/\{\{earliest\}\}/gi, earliest)
         .replace(/\{\{latest\}\}/gi, latest)
-        .replace(/\{\{events\}\}/gi, eventsText);
+        .replace(/\{\{events\}\}/gi, eventsText) + timelineOrderGuard;
 
     // Call LLM for summarization — compatible with all providers
     // label 用于在「底层调用大模型日志」中标识这是记忆总结调用

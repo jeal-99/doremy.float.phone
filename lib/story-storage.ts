@@ -335,6 +335,12 @@ export type StoryMemorySettings = {
   writeCoreMemory: boolean;
   writeBranchMemory: boolean;
   allowOtherBranchesRead: boolean;
+  /**
+   * 按剧情目录时间线自动隔离记忆（默认开启）：
+   * 写第 N 节时，自动继承并读取排列在它前面的第 1..N-1 节摘要，
+   * 并屏蔽排在后面的未来章节与它们生成的长期/核心记忆及更晚时间的公共记忆。
+   */
+  timelineAutoIsolate?: boolean;
   /** 当前分线允许读取的其他分线 session id。 */
   readableBranchIds: string[];
   /** 允许共享给其他分线的记忆类型。 */
@@ -353,6 +359,7 @@ export const DEFAULT_STORY_MEMORY_SETTINGS: StoryMemorySettings = {
   writeCoreMemory: true,
   writeBranchMemory: true,
   allowOtherBranchesRead: true,
+  timelineAutoIsolate: true,
   readableBranchIds: [],
   sharedMemoryTypes: ["branch", "public_short_term", "long_term", "core"],
 };
@@ -408,6 +415,11 @@ export type StorySession = {
   branchOrder?: number;
   /** 用户在目录时间线中手动标注或 AI 识别的时间标签（如「相遇前 · 初雪」）。 */
   storyTimeLabel?: string;
+  /**
+   * 故事发生时间锚点（可选，如 2024-11-28 或 YYYY-MM-DDTHH:mm）。
+   * 仅作用于角色记忆归类与时间线过滤，可随时修改；不影响实际消息记录时间。
+   */
+  storyDateAnchor?: string;
   /** 目录时间线是否锁定拖动排序（默认 true 锁定，解锁后可在主线与分线间拖动）。 */
   timelineSortLocked?: boolean;
   createdAt?: string;
@@ -1060,6 +1072,7 @@ export function loadStoryProjectionEntries(
     return targetEnabled && (!item.independentStory || Boolean(item.includedInMemoryAt) || Boolean(item.memorySettings));
   });
   if (!sessions.length) return [];
+  const sessionMetaById = new Map(sessions.map((session) => [session.id, session]));
   const messages = sessions.flatMap((session) => loadStoryMessages(session.id))
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   const projections: StoryProjectionEntry[] = [];
@@ -1073,12 +1086,26 @@ export function loadStoryProjectionEntries(
     const summaryText = compactProjectionText(current.storySummary, 500);
     if (!summaryText) continue;
 
+    const sessionMeta = sessionMetaById.get(current.sessionId);
+    const chapterTitle = (sessionMeta?.branchId || "main") === "main"
+      ? (sessionMeta?.branchName?.trim() || "主线剧情")
+      : (sessionMeta?.branchName?.trim() || "分线剧情");
+    const storyDateAnchor = sessionMeta?.storyDateAnchor?.trim();
+    const storyTimeLabel = sessionMeta?.storyTimeLabel?.trim();
+    const storyTimeParts = [
+      storyDateAnchor ? `故事日期：${storyDateAnchor}` : "",
+      storyTimeLabel ? `阶段：${storyTimeLabel}` : "",
+    ].filter(Boolean).join(" · ");
+    const storyContextTag = storyTimeParts
+      ? `｜剧情章节：${chapterTitle}（${storyTimeParts}，记录生成时间非故事发生时间）`
+      : (sessionMeta?.branchId && sessionMeta.branchId !== "main" ? `｜剧情分线：${chapterTitle}` : "");
+
     const ts = formatChatTimestamp(current.createdAt);
     projections.push({
       id: `story_projection_${current.id}`,
       sessionId: current.sessionId,
       timestamp: current.createdAt,
-      content: `[事件 ${ts}] ${summaryText}`,
+      content: `[事件 ${ts}${storyContextTag}] ${summaryText}`,
     });
   }
 

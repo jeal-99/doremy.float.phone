@@ -1117,10 +1117,14 @@ export function prepareShortTermContext(
         includeTimeline?: boolean;
         /** 只读取该时间之后的跨应用最近事件；剧情分线用它隔离创建前的短期记忆。 */
         afterTimestamp?: string;
+        /** 只读取该时间之前（含）的跨应用最近事件；按故事时间锚点隔离未来消息。 */
+        beforeTimestamp?: string;
         /** false 时仅保留剧情 APP 时间线，不读取其他 APP 的相关事件。 */
         includeOtherApps?: boolean;
         /** false 时排除其他剧情分线写入公共时间线的事件（只影响 story）。 */
         includeStoryPublic?: boolean;
+        /** 仅允许读取指定剧情 sessionId 的剧情事件（用于只读当前节之前的剧情）。 */
+        allowedStorySessionIds?: string[];
         memoryTarget?: "short_term" | "long_term" | "core";
         timeAware?: boolean;
         promptTimestampOptions?: PromptTimestampOptions;
@@ -1142,6 +1146,14 @@ export function prepareShortTermContext(
         promptTimestampOptions: options?.promptTimestampOptions,
     });
 
+    if (options?.beforeTimestamp) {
+        const cutoff = options.beforeTimestamp;
+        timeline = timeline.filter((entry) => entry.sourceApp === "story" || !entry.timestamp || entry.timestamp <= cutoff);
+    }
+    if (options?.allowedStorySessionIds) {
+        const allowedStorySet = new Set(options.allowedStorySessionIds);
+        timeline = timeline.filter((entry) => entry.sourceApp !== "story" || (entry.sessionId ? allowedStorySet.has(entry.sessionId) : false));
+    }
     if (options?.includeOtherApps === false) {
         timeline = timeline.filter((entry) => entry.sourceApp === "story");
     }
@@ -1672,10 +1684,11 @@ export function formatTimelineForSummarization(
             timeAware,
         })}`)
         .join("\n");
+    const timestamps = entries.map(e => e.timestamp).filter(Boolean).sort();
     return {
         eventsText,
-        earliest: entries[0].timestamp,
-        latest: entries[entries.length - 1].timestamp,
+        earliest: timestamps[0] ?? entries[0].timestamp,
+        latest: timestamps[timestamps.length - 1] ?? entries[entries.length - 1].timestamp,
         count: entries.length,
     };
 }
