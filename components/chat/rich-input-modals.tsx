@@ -471,8 +471,22 @@ export function VoiceRecordModal({ characterId, onSend, onClose }: VoiceRecordMo
             return;
         }
 
-        // Android 优先用系统原生 SpeechRecognizer：不经过用户的语音模型/API，
-        // 说完直接拿系统转写文字，发成语音条。
+        // Android 已配置 OpenAI 兼容云端 STT 且支持录音时，优先走录音 + 云端转写：
+        // 这样发出去的是用户真实声音，同时角色也能读到转写文字。
+        if (isAndroidBrowser() && androidCloudStt && isCallRecordingSupported()) {
+            try {
+                const recording = await startCallRecording();
+                androidRecordingRef.current = recording;
+                setState("recording");
+                setInterim("🎙️ 正在录音…");
+            } catch (error) {
+                setInterim(error instanceof Error ? error.message : "录音失败");
+                showSttCompatibilityWarning();
+            }
+            return;
+        }
+
+        // 未配置云端 STT（或当前环境不支持录音）时，再回落到安卓系统原生 SpeechRecognizer。
         if (isAndroidBrowser() && nativeSpeech) {
             setState("recording");
             setInterim("🎙️ 正在听…");
@@ -523,23 +537,9 @@ export function VoiceRecordModal({ characterId, onSend, onClose }: VoiceRecordMo
             return;
         }
 
-        // Android WebView 没有 Web Speech API：改用壳里已有的录音 + 云端 STT，
-        // 这样发出去的是用户真实声音，同时角色也能读到转写文字。
-        if (isAndroidBrowser() && androidCloudStt) {
-            if (!isCallRecordingSupported()) {
-                setInterim("当前环境不支持录音");
-                showSttCompatibilityWarning();
-                return;
-            }
-            try {
-                const recording = await startCallRecording();
-                androidRecordingRef.current = recording;
-                setState("recording");
-                setInterim("🎙️ 正在录音…");
-            } catch (error) {
-                setInterim(error instanceof Error ? error.message : "录音失败");
-                showSttCompatibilityWarning();
-            }
+        if (isAndroidBrowser() && androidCloudStt && !isCallRecordingSupported()) {
+            setInterim("当前环境不支持录音");
+            showSttCompatibilityWarning();
             return;
         }
 
@@ -635,7 +635,6 @@ export function VoiceRecordModal({ characterId, onSend, onClose }: VoiceRecordMo
             } catch (error) {
                 setState("idle");
                 setInterim(error instanceof Error ? error.message : "语音识别失败");
-                showSttCompatibilityWarning();
             }
             return;
         }
@@ -745,11 +744,11 @@ export function VoiceRecordModal({ characterId, onSend, onClose }: VoiceRecordMo
                     {(state === "recording" || state === "processing") && (
                         <span className="ts-13 text-[var(--c-icon)]">{interim || "点击停止录音"}</span>
                     )}
-                    {inputMode === "voice" && nativeSpeech && state === "idle" && (
-                        <span className="px-3 text-center text-[11px] leading-relaxed text-[var(--c-icon)]">点麦克风开始说话，停止后由系统语音识别转成文字，再发成语音条；不经过你自己的语音模型/API。</span>
+                    {inputMode === "voice" && androidCloudStt && isCallRecordingSupported() && state === "idle" && (
+                        <span className="px-3 text-center text-[11px] leading-relaxed text-[var(--c-icon)]">点麦克风开始录音；停止后会先用你配置的云端 STT 转写成文字给角色读，同时把真实录音一起发出去。</span>
                     )}
-                    {inputMode === "voice" && !nativeSpeech && androidCloudStt && state === "idle" && (
-                        <span className="px-3 text-center text-[11px] leading-relaxed text-[var(--c-icon)]">点麦克风开始录音；停止后会先转写成文字给角色读，同时把真实录音一起发出去。</span>
+                    {inputMode === "voice" && !(androidCloudStt && isCallRecordingSupported()) && nativeSpeech && state === "idle" && (
+                        <span className="px-3 text-center text-[11px] leading-relaxed text-[var(--c-icon)]">点麦克风开始说话，停止后由系统语音识别转成文字，再发成语音条；不经过你自己的语音模型/API。</span>
                     )}
                 </div>
                 <div className="flex gap-3 w-full">
