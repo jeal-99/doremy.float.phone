@@ -2889,7 +2889,16 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
                     });
                     continue;
                 }
-                if (!isFirst && !revealOptions?.instantReveal) await abortableDelay(800, guard?.signal);
+                if (!isFirst && !revealOptions?.instantReveal) {
+                    const partLen = (part.content || part.mediaData?.label || "").trim().length;
+                    const groupStateValues = getCurrentStateForCharacter(r.characterId);
+                    const highEnergy = groupStateValues.some(sv => /兴奋|焦虑|急|激动|生气|愤怒/.test(sv.name) && sv.value >= 65);
+                    const lowEnergy = groupStateValues.some(sv => /低落|困|犹豫|冷淡|难过/.test(sv.name) && sv.value >= 65);
+                    const pace = highEnergy ? 0.78 : lowEnergy ? 1.22 : 1;
+                    const baseMs = part.mediaType === "sticker" ? 450 : (520 + Math.min(2200, partLen * 34));
+                    const waitMs = Math.round(Math.max(400, Math.min(3400, baseMs * pace * (0.88 + Math.random() * 0.24))));
+                    await abortableDelay(waitMs, guard?.signal);
+                }
                 throwIfGenerationStopped(guard);
                 isFirst = false;
                 const attachHere = !attachedState && canCarryFoldedPanel(part);
@@ -3438,6 +3447,54 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
             return msg;
         };
 
+        // 计算模拟真人思考 + 打字的动态节奏延迟：结合文本长度、媒体类型与当前情绪状态值
+        const computeNaturalTypingDelayMs = (entry: { draft: AssistantMessageDraft }, index: number): number => {
+            const draft = entry.draft;
+            const contentLen = (draft.content || "").trim().length;
+            const mediaType = draft.mediaType;
+
+            // 1) 基础思考/组织时间 + 按字符数模拟打字耗时
+            let delay = 520;
+            if (mediaType === "sticker") {
+                delay = 420 + Math.random() * 260;
+            } else if (mediaType === "image" || mediaType === "audio") {
+                delay = 900 + Math.min(1800, (draft.mediaData?.label?.length || 12) * 28);
+            } else if (mediaType === "red_packet" || mediaType === "transfer" || mediaType === "location" || mediaType === "music_share" || mediaType === "app_card") {
+                delay = 780 + Math.random() * 320;
+            } else {
+                // 纯文字：短句约 650-950ms，中等 1.1-1.9s，长句最多 ~3.2s
+                const typingMs = Math.min(2500, contentLen * 36);
+                delay = 480 + typingMs;
+            }
+
+            // 2) 根据当前情绪/状态值调节节奏系数（不改动角色人设，仅影响弹条间隔）
+            const stateMap = new Map<string, number>();
+            for (const sv of stateValues) stateMap.set(sv.name, sv.value);
+            const getMoodVal = (keywords: RegExp) => {
+                for (const [k, v] of stateMap.entries()) {
+                    if (keywords.test(k)) return v;
+                }
+                return null;
+            };
+            let paceMultiplier = 1;
+            const anxiety = getMoodVal(/焦虑|紧张|急躁|兴奋|激动|慌/);
+            const anger = getMoodVal(/愤怒|生气|烦躁|嫉妒/);
+            const calm = getMoodVal(/平静|倦|困|低落|难过|悲伤|犹豫|冷淡|防备/);
+            const affection = getMoodVal(/好感|依赖|亲密|开心|愉悦/);
+
+            if (anxiety !== null && anxiety >= 65) paceMultiplier *= 0.72; // 急切/激动时语速和连发更快
+            if (anger !== null && anger >= 70) paceMultiplier *= contentLen < 16 ? 0.68 : 1.12; // 生气时短句连怼更快，长段憋大招略停顿
+            if (calm !== null && calm >= 65) paceMultiplier *= 1.25; // 犹豫/低落/疲惫时打字更慢、停顿更久
+            if (affection !== null && affection >= 75 && index === 1) paceMultiplier *= 0.88;
+
+            // 3) 若语句以省略号或问号结尾，模拟稍长的停顿感；随机微扰避免机械感
+            if (/[…\.]{2,}$|[？?]$/.test((draft.content || "").trim())) {
+                delay += 260;
+            }
+            const jitter = 0.88 + Math.random() * 0.24;
+            return Math.round(Math.max(380, Math.min(3600, delay * paceMultiplier * jitter)));
+        };
+
         // Display messages one by one with staggered delays; update preview and notice with the same rhythm.
         // 流式预览已经按段展示过一遍时（instantReveal）直接全部放出，避免二次「重播」。
         if (messageDrafts.length <= 1 || options?.instantReveal) {
@@ -3445,7 +3502,8 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
         } else {
             publishVisibleMessage(messageDrafts[0]);
             for (let i = 1; i < messageDrafts.length; i++) {
-                await abortableDelay(800, options?.signal);
+                const waitMs = computeNaturalTypingDelayMs(messageDrafts[i], i);
+                await abortableDelay(waitMs, options?.signal);
                 throwIfGenerationStopped(options);
                 publishVisibleMessage(messageDrafts[i]);
             }
