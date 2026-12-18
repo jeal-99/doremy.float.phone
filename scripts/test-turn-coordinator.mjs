@@ -60,4 +60,13 @@ assert.equal(getActiveTurn("char-b", "group-session-3"), null, "preempting one p
 replacement.end();
 assert.equal(listActiveTurns().length, 0);
 
+const randomLifeTurn = beginTurn({ kind: "random_life_event", characterId: "char-a", sessionId: "chat-session" });
+assert.ok(randomLifeTurn, "random life event should start when the character is idle");
+assert.equal(beginTurn({ kind: "timed_wake", characterId: "char-a", sessionId: "chat-session" }), null, "lower-priority timed wake must not preempt random life event");
+const idlePreempt = beginTurn({ kind: "idle_reconnect", characterId: "char-a", sessionId: "chat-session" });
+assert.ok(idlePreempt, "idle reconnect should preempt random life event");
+assert.equal(randomLifeTurn.signal.aborted, true, "preempted random life event must abort");
+idlePreempt.end();
+assert.equal(listActiveTurns().length, 0);
+
 console.log("Turn coordinator cross-channel and group arbitration tests passed.");

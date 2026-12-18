@@ -221,6 +221,16 @@ function mergeMissingBuiltinAppPrompts(existing: PresetConfig): PresetConfig {
     if (cursor < 0) cursor = order.length;
     for (const prompt of missing) {
         if (order.some(entry => entry.identifier === prompt.identifier)) continue;
+        if (prompt.identifier === "chat_random_life_event") {
+            const idleIdx = order.findIndex(entry => entry.identifier === "chat_idle_reconnect");
+            if (idleIdx >= 0) {
+                order.splice(idleIdx + 1, 0, { identifier: prompt.identifier, enabled: true });
+                if (idleIdx + 1 <= cursor) cursor += 1;
+                continue;
+            }
+            order.push({ identifier: prompt.identifier, enabled: true });
+            continue;
+        }
         order.splice(cursor, 0, { identifier: prompt.identifier, enabled: true });
         cursor += 1;
     }

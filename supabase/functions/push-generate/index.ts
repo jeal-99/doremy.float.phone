@@ -1815,10 +1815,20 @@ Deno.serve(async (req: Request) => {
       return;
     }
     const idleRepeat = payload.merge?.idleRepeat as
-      | { intervalMs?: number; remaining?: number; quietWin?: { startMin: number; endMin: number; tzOffsetMin: number } | null }
+      | {
+        intervalMs?: number;
+        minIntervalMs?: number;
+        maxIntervalMs?: number;
+        remaining?: number;
+        quietWin?: { startMin: number; endMin: number; tzOffsetMin: number } | null;
+      }
       | undefined;
-    if (!payload.merge?.lifeScene && idleRepeat && Number(idleRepeat.remaining) > 0 && Number(idleRepeat.intervalMs) > 0) {
-      const intervalMs = Number(idleRepeat.intervalMs);
+    if (!payload.merge?.lifeScene && idleRepeat && Number(idleRepeat.remaining) > 0 && (Number(idleRepeat.intervalMs) > 0 || Number(idleRepeat.minIntervalMs) > 0)) {
+      const minMs = Number(idleRepeat.minIntervalMs) > 0 ? Number(idleRepeat.minIntervalMs) : Number(idleRepeat.intervalMs);
+      const maxMs = Number(idleRepeat.maxIntervalMs) >= minMs ? Number(idleRepeat.maxIntervalMs) : minMs;
+      const intervalMs = maxMs > minMs
+        ? minMs + Math.floor(Math.random() * (maxMs - minMs + 1))
+        : minMs;
       let nextFire = Date.now() + intervalMs;
       // 落在安静时段内则顺延到时段结束
       const quiet = idleRepeat.quietWin;
@@ -1832,10 +1842,15 @@ Deno.serve(async (req: Request) => {
           nextFire += untilEnd * 60000;
         }
       }
-      const nextMerge = {
+      const nextMerge: Record<string, unknown> = {
         ...payload.merge,
         armAt: new Date(nextFire).toISOString(),
-        idleReconnect: { ...(payload.merge?.idleReconnect as Record<string, unknown> ?? {}), firedAt: nextFire },
+        ...(payload.merge?.idleReconnect
+          ? { idleReconnect: { ...(payload.merge.idleReconnect as Record<string, unknown>), firedAt: nextFire } }
+          : {}),
+        ...(payload.merge?.randomLifeEvent
+          ? { randomLifeEvent: { ...(payload.merge.randomLifeEvent as Record<string, unknown>), firedAt: nextFire } }
+          : {}),
         idleRepeat: Number(idleRepeat.remaining) - 1 > 0
           ? { ...idleRepeat, remaining: Number(idleRepeat.remaining) - 1 }
           : undefined,
@@ -1854,18 +1869,16 @@ Deno.serve(async (req: Request) => {
           payload: await encryptPayload(JSON.stringify(nextPayload), payloadKey),
         }]),
       }).catch(() => undefined);
-      // 同规则去重（服务端兜底）：冷场重连的下一发既可能由这里续排，也可能由
-      // 客户端重挂（切后台/回前台都会重新挂单）。两边并行时旧链不会消失——
-      // 曾出现同一条「长时间没消息」规则 2 分半内跑出 6 单（:0 / :0+ / :0++ /
-      // :1 / :1+ / :2），用户被连弹好几条通知。客户端虽有延迟清理，但依赖
-      // 页面还活着，App 被杀或长时间后台时根本不执行。
-      // 这里以规则为界清掉其它还挂着的 pending，只留刚挂上的这一单。
-      // 仅在本链还会继续（nextMerge.idleRepeat 仍在）时清理：若是最后一发，
-      // 服务端链到此结束，此时再删客户端的单会让这条规则彻底没有后续。
-      // trigger_key 形如 idle:<ruleId>:<n>，ruleId 内不含冒号，取最后一个冒号及之前即前缀。
-      if (nextMerge.idleRepeat && job.trigger_key.startsWith("idle:")) {
+      // 同规则去重（服务端兜底）：冷场重连 / 随机生活主动消息的下一发既可能由这里续排，
+      // 也可能由客户端重挂。两边并行时以规则前缀为界清掉其它 pending，只留刚挂上的这一单。
+      const repeatRoot = job.trigger_key.startsWith("idle:")
+        ? "idle:"
+        : job.trigger_key.startsWith("randlife:")
+          ? "randlife:"
+          : "";
+      if (nextMerge.idleRepeat && repeatRoot) {
         const rulePrefix = job.trigger_key.slice(0, job.trigger_key.lastIndexOf(":") + 1);
-        if (rulePrefix.length > "idle:".length) {
+        if (rulePrefix.length > repeatRoot.length) {
           await rest(
             `push_jobs?user_id=eq.${encodeURIComponent(job.user_id)}`
             + `&trigger_key=like.${encodeURIComponent(`${rulePrefix}%`)}`

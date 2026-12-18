@@ -8,6 +8,7 @@
 import { loadChatSessions, resolveSessionCharacterId } from "./chat-storage";
 import { loadCharacters } from "./character-storage";
 import { loadIdleReconnectRules } from "./idle-reconnect-storage";
+import { loadRandomLifeEventRules } from "./random-life-event-storage";
 import { loadTimedWakeSchedules } from "./timed-wake-storage";
 
 /** 服务端返回的一条原始任务。 */
@@ -122,6 +123,19 @@ function describeTriggerKey(triggerKey: string): Described {
       sessionId: rule?.sessionId ?? "",
       characterName: rule ? characterNameFor(rule.characterId) : (ruleId ? "（规则已删除）" : ""),
       label: `冷场重连${suffix}`,
+      system: false,
+    };
+  }
+  if (key.startsWith("randlife:")) {
+    const rest = key.slice("randlife:".length);
+    const sep = rest.lastIndexOf(":");
+    const ruleId = sep > 0 ? rest.slice(0, sep) : rest;
+    const rule = loadRandomLifeEventRules().find(item => item.id === ruleId);
+    return {
+      characterId: rule?.characterId ?? "",
+      sessionId: rule?.sessionId ?? "",
+      characterName: rule ? characterNameFor(rule.characterId) : (ruleId ? "（规则已删除）" : ""),
+      label: `随机生活主动消息${suffix}`,
       system: false,
     };
   }

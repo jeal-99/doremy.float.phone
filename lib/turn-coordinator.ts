@@ -1,11 +1,11 @@
 // 单机自用场景下的统一回合调度：同一角色跨会话互斥，群聊一次锁定全部参与角色。
 export type TurnKind =
     | "user_reply" | "call" | "call_end" | "life_scene" | "followup"
-    | "idle_reconnect" | "timed_wake" | "check_in" | "period_care";
+    | "idle_reconnect" | "random_life_event" | "timed_wake" | "check_in" | "period_care";
 
 export const TURN_PRIORITY: Record<TurnKind, number> = {
     call: 110, call_end: 110, user_reply: 100, life_scene: 90, followup: 80,
-    idle_reconnect: 70, timed_wake: 60, check_in: 50, period_care: 40,
+    idle_reconnect: 70, random_life_event: 65, timed_wake: 60, check_in: 50, period_care: 40,
 };
 
 export type TurnHandle = {

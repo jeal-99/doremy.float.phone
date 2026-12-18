@@ -36,6 +36,22 @@ import { loadPushCloudScheduled, savePushCloudScheduled } from "@/lib/cloud-depl
 import { armIdleReconnectBailout, armTimedWakeBailout, cancelBailoutKey, cancelBailoutPrefix } from "@/lib/push-bailout-client";
 import { loadTimedWakeSchedules, makeTimedWakeId, removeTimedWakeSchedule, saveTimedWakeSchedule, type TimedWakeSchedule } from "@/lib/timed-wake-storage";
 import { IDLE_RECONNECT_MAX_CONSECUTIVE, loadIdleReconnectRules, removeIdleReconnectRule, upsertIdleReconnectRule, type IdleReconnectRule } from "@/lib/idle-reconnect-storage";
+import { armRandomLifeEventBailout } from "@/lib/push-bailout-client";
+import {
+    buildDefaultEventPool,
+    getEffectiveDailyCount,
+    loadRandomLifeEventRules,
+    makeRandomLifeEventId,
+    pickNextDelayMs,
+    pickRandomEventItem,
+    PROACTIVE_COOLDOWN_MINUTES_DEFAULT,
+    removeRandomLifeEventRule,
+    updateRandomLifeEventRule,
+    upsertRandomLifeEventRule,
+    type RandomLifeEventItem,
+    type RandomLifeEventRule,
+} from "@/lib/random-life-event-storage";
+import { evolveRandomLifeIdeasForRule } from "@/lib/random-life-event-evolver";
 import { addChatContact, createOrGetSession } from "@/lib/chat-storage";
 import { kvGet, kvSet, kvRemove } from "@/lib/kv-db";
 import { formatWalletAmount, getWalletBalance, loadWalletState, WALLET_UPDATED_EVENT } from "@/lib/wallet-storage";
@@ -1265,18 +1281,28 @@ function OfflinePushSettingsPage({ onBack }: { onBack: () => void }) {
     const [quietEnd, setQuietEnd] = useState(storedQuiet ? `${storedQuiet[3].padStart(2, "0")}:${storedQuiet[4]}` : "08:00");
     const [timedSchedules, setTimedSchedules] = useState<TimedWakeSchedule[]>([]);
     const [idleRules, setIdleRules] = useState<IdleReconnectRule[]>([]);
-    const [tmMode, setTmMode] = useState<"idle" | "once">("idle");
+    const [randomLifeRules, setRandomLifeRules] = useState<RandomLifeEventRule[]>([]);
+    const [tmMode, setTmMode] = useState<"idle" | "once" | "random_life">("idle");
     const [tmCharId, setTmCharId] = useState("");
     const [tmValue, setTmValue] = useState("60");
     const [tmUnit, setTmUnit] = useState<"minute" | "hour" | "day">("minute");
     const [tmIdleValue, setTmIdleValue] = useState("5");
     const [tmIdleUnit, setTmIdleUnit] = useState<"minute" | "hour" | "day">("minute");
+    const [rlMinMinutes, setRlMinMinutes] = useState("45");
+    const [rlMaxMinutes, setRlMaxMinutes] = useState("150");
+    const [rlDailyLimit, setRlDailyLimit] = useState("4");
+    const [rlCooldownMinutes, setRlCooldownMinutes] = useState(String(PROACTIVE_COOLDOWN_MINUTES_DEFAULT));
+    const [rlAutoEvolve, setRlAutoEvolve] = useState(true);
+    const [editingPoolRuleId, setEditingPoolRuleId] = useState<string | null>(null);
+    const [newPoolEventText, setNewPoolEventText] = useState("");
+    const [evolvingRuleId, setEvolvingRuleId] = useState<string | null>(null);
     const [tmHint, setTmHint] = useState<string | null>(null);
     const [tmBusy, setTmBusy] = useState(false);
 
     const refreshTimedSchedules = () => {
         setTimedSchedules(loadTimedWakeSchedules().slice().sort((a, b) => a.fireAt - b.fireAt));
         setIdleRules(loadIdleReconnectRules().slice().sort((a, b) => a.createdAt - b.createdAt));
+        setRandomLifeRules(loadRandomLifeEventRules().slice().sort((a, b) => a.createdAt - b.createdAt));
     };
 
     useEffect(() => {
@@ -1401,6 +1427,132 @@ function OfflinePushSettingsPage({ onBack }: { onBack: () => void }) {
         removeTimedWakeSchedule(schedule.id);
         cancelBailoutKey(`timedwake:${schedule.id}`);
         refreshTimedSchedules();
+    };
+
+    const handleCreateRandomLifeRule = async () => {
+        if (tmBusy) return;
+        if (!tmCharId) { setTmHint("请选择角色。"); return; }
+        const minM = Math.round(Number(rlMinMinutes));
+        const maxM = Math.round(Number(rlMaxMinutes));
+        const daily = Math.round(Number(rlDailyLimit));
+        const cooldown = Math.round(Number(rlCooldownMinutes));
+        if (!Number.isFinite(minM) || minM < 1) { setTmHint("最短间隔至少 1 分钟。"); return; }
+        if (!Number.isFinite(maxM) || maxM < minM) { setTmHint("最长间隔不能小于最短间隔。"); return; }
+        if (!Number.isFinite(daily) || daily < 1 || daily > 20) { setTmHint("每日次数上限范围是 1~20。"); return; }
+        if (!Number.isFinite(cooldown) || cooldown < 0 || cooldown > 240) { setTmHint("防撞车冷却范围是 0~240 分钟。"); return; }
+
+        addChatContact(tmCharId);
+        const session = createOrGetSession(tmCharId);
+        const existing = loadRandomLifeEventRules().find(item => item.characterId === tmCharId);
+        const pool = existing?.eventPool?.length ? existing.eventPool : buildDefaultEventPool();
+        const nextEvt = pickRandomEventItem(pool, existing?.lastEventId);
+        const delayMs = pickNextDelayMs(minM, maxM);
+        const now = Date.now();
+        const rule = upsertRandomLifeEventRule({
+            id: existing?.id ?? `rle_${tmCharId}_${now.toString(36)}`,
+            characterId: tmCharId,
+            sessionId: session.id,
+            minIntervalMinutes: minM,
+            maxIntervalMinutes: maxM,
+            dailyLimit: daily,
+            cooldownMinutes: cooldown,
+            autoEvolveFromMemory: rlAutoEvolve,
+            maxAiIdeas: existing?.maxAiIdeas ?? 12,
+            eventPool: pool,
+            nextFireAt: now + delayMs,
+            nextEventText: nextEvt?.text ?? "",
+            dailyCountDate: existing?.dailyCountDate,
+            dailyCount: existing?.dailyCount ?? 0,
+            lastFiredAt: existing?.lastFiredAt,
+            lastEventId: existing?.lastEventId,
+            lastIdeaEvolvedAt: existing?.lastIdeaEvolvedAt,
+            enabled: true,
+            createdAt: existing?.createdAt ?? now,
+            updatedAt: now,
+        });
+        setTmBusy(true);
+        setTmHint("已保存随机生活主动规则，正在预约离线推送...");
+        const armResult = await armRandomLifeEventBailout(rule);
+        setTmBusy(false);
+        setTmHint(armResult.ok
+            ? `已启用：TA 会在 ${minM}~${maxM} 分钟随机区间内从生活事件池抽选灵感找你聊天（每日最多 ${daily} 次）；服务端离线推送已预约。`
+            : `已保存本地规则，但离线推送未预约成功：${armResult.reason}`);
+        refreshTimedSchedules();
+    };
+
+    const handleToggleRandomLifeRule = async (rule: RandomLifeEventRule) => {
+        const nextEnabled = !rule.enabled;
+        const updated = updateRandomLifeEventRule(rule.id, curr => ({
+            ...curr,
+            enabled: nextEnabled,
+        }));
+        if (!updated) return;
+        if (!nextEnabled) {
+            await cancelBailoutPrefix(`randlife:${rule.id}:`);
+            setTmHint("已暂停该角色的随机生活主动消息。");
+        } else {
+            const res = await armRandomLifeEventBailout(updated);
+            setTmHint(res.ok ? "已重新开启并预约离线推送。" : `已重新开启（离线未预约：${res.reason}）。`);
+        }
+        refreshTimedSchedules();
+    };
+
+    const handleDeleteRandomLifeRule = (rule: RandomLifeEventRule) => {
+        removeRandomLifeEventRule(rule.id);
+        void cancelBailoutPrefix(`randlife:${rule.id}:`);
+        if (editingPoolRuleId === rule.id) setEditingPoolRuleId(null);
+        refreshTimedSchedules();
+    };
+
+    const handleAddPoolItem = (ruleId: string) => {
+        const text = newPoolEventText.trim().slice(0, 200);
+        if (!text) return;
+        updateRandomLifeEventRule(ruleId, curr => {
+            if (curr.eventPool.some(item => item.text === text)) return curr;
+            const nextItem: RandomLifeEventItem = {
+                id: makeRandomLifeEventId("user"),
+                text,
+                source: "user",
+                createdAt: Date.now(),
+            };
+            return { ...curr, eventPool: [...curr.eventPool, nextItem] };
+        });
+        setNewPoolEventText("");
+        refreshTimedSchedules();
+    };
+
+    const handleRemovePoolItem = (ruleId: string, itemId: string) => {
+        updateRandomLifeEventRule(ruleId, curr => {
+            if (curr.eventPool.length <= 1) {
+                setTmHint("事件池至少保留 1 条灵感。");
+                return curr;
+            }
+            const nextPool = curr.eventPool.filter(item => item.id !== itemId);
+            const nextEventText = nextPool.some(item => item.text === curr.nextEventText)
+                ? curr.nextEventText
+                : (pickRandomEventItem(nextPool, curr.lastEventId)?.text ?? "");
+            return { ...curr, eventPool: nextPool, nextEventText };
+        });
+        refreshTimedSchedules();
+    };
+
+    const handleEvolvePoolNow = async (rule: RandomLifeEventRule) => {
+        if (evolvingRuleId) return;
+        setEvolvingRuleId(rule.id);
+        setTmHint("正在结合记忆与近期聊天构思新的生活灵感...");
+        try {
+            const res = await evolveRandomLifeIdeasForRule(rule, { force: true });
+            if (res.ok && res.addedTexts.length > 0) {
+                setTmHint(`已补充 ${res.addedTexts.length} 条新灵感进事件池。`);
+            } else if (res.ok) {
+                setTmHint("本次没有新增不重复的灵感，事件池保持不变。");
+            } else {
+                setTmHint(`构思未完成：${res.reason || "请稍后重试"}`);
+            }
+            refreshTimedSchedules();
+        } finally {
+            setEvolvingRuleId(null);
+        }
     };
 
     const formatFireAt = (fireAt: number) => {
@@ -1536,9 +1688,10 @@ function OfflinePushSettingsPage({ onBack }: { onBack: () => void }) {
                             <select
                                 className="text-right border-none outline-none ts-13 text-[var(--c-text)] bg-transparent"
                                 value={tmMode}
-                                onChange={e => setTmMode(e.target.value as "idle" | "once")}
+                                onChange={e => setTmMode(e.target.value as "idle" | "once" | "random_life")}
                             >
                                 <option value="idle">长时间没消息时（可重复）</option>
+                                <option value="random_life">随机生活主动消息（事件池）</option>
                                 <option value="once">固定时间后（一次）</option>
                             </select>
                         </div>
@@ -1586,6 +1739,68 @@ function OfflinePushSettingsPage({ onBack }: { onBack: () => void }) {
                                 </select>
                             </div>
                         </div>
+                    ) : tmMode === "random_life" ? (
+                        <>
+                            <div className="menu-item">
+                                <ProfileSettingsIcon icon={Clock} color={BINDING_ACCENTS.voice} />
+                                <div className="menu-label-group">
+                                    <span className="menu-label">随机间隔（分钟）</span>
+                                    <span className="menu-desc">在最短~最长区间内随机挑选触发时间</span>
+                                </div>
+                                <div className="menu-right flex items-center gap-1 ts-13">
+                                    <input
+                                        type="number"
+                                        min={1}
+                                        className="w-[52px] text-right border-none outline-none ts-13 text-[var(--c-text)] bg-transparent"
+                                        value={rlMinMinutes}
+                                        onChange={e => setRlMinMinutes(e.target.value)}
+                                    />
+                                    <span className="opacity-60">~</span>
+                                    <input
+                                        type="number"
+                                        min={1}
+                                        className="w-[52px] text-right border-none outline-none ts-13 text-[var(--c-text)] bg-transparent"
+                                        value={rlMaxMinutes}
+                                        onChange={e => setRlMaxMinutes(e.target.value)}
+                                    />
+                                </div>
+                            </div>
+                            <div className="menu-item">
+                                <ProfileSettingsIcon icon={SlidersHorizontal} color={BINDING_ACCENTS.memory} />
+                                <div className="menu-label-group">
+                                    <span className="menu-label">每日次数上限 / 防撞车冷却</span>
+                                    <span className="menu-desc">每日上限（次）与其它主动消息后的保护冷却（分钟）</span>
+                                </div>
+                                <div className="menu-right flex items-center gap-2 ts-13">
+                                    <input
+                                        type="number"
+                                        min={1}
+                                        max={20}
+                                        className="w-[44px] text-right border-none outline-none ts-13 text-[var(--c-text)] bg-transparent"
+                                        value={rlDailyLimit}
+                                        onChange={e => setRlDailyLimit(e.target.value)}
+                                    />
+                                    <span className="opacity-60">次 ·</span>
+                                    <input
+                                        type="number"
+                                        min={0}
+                                        max={240}
+                                        className="w-[44px] text-right border-none outline-none ts-13 text-[var(--c-text)] bg-transparent"
+                                        value={rlCooldownMinutes}
+                                        onChange={e => setRlCooldownMinutes(e.target.value)}
+                                    />
+                                    <span className="opacity-60">分</span>
+                                </div>
+                            </div>
+                            <div className="menu-item">
+                                <ProfileSettingsIcon icon={Bell} color={BINDING_ACCENTS.preset} />
+                                <div className="menu-label-group">
+                                    <span className="menu-label">基于记忆自动补充生活灵感</span>
+                                    <span className="menu-desc">触发后或记忆总结后自动构思贴合近期经历的新事件</span>
+                                </div>
+                                <Toggle checked={rlAutoEvolve} onChange={setRlAutoEvolve} />
+                            </div>
+                        </>
                     ) : (
                         <div className="menu-item">
                             <ProfileSettingsIcon icon={Clock} color={BINDING_ACCENTS.voice} />
@@ -1613,21 +1828,126 @@ function OfflinePushSettingsPage({ onBack }: { onBack: () => void }) {
                         </div>
                     )}
                     <div className="menu-item" style={{ alignItems: "stretch", flexDirection: "column", gap: 8 }}>
-                        <button className="ui-btn ui-btn-soft-action w-full" onClick={tmMode === "idle" ? handleCreateIdleRule : handleCreateTimedMsg} disabled={tmBusy}>
-                            {tmBusy ? "创建中..." : "创建"}
+                        <button
+                            className="ui-btn ui-btn-soft-action w-full"
+                            onClick={tmMode === "idle" ? handleCreateIdleRule : tmMode === "random_life" ? handleCreateRandomLifeRule : handleCreateTimedMsg}
+                            disabled={tmBusy}
+                        >
+                            {tmBusy ? "创建中..." : tmMode === "random_life" ? "启用 / 更新随机生活规则" : "创建"}
                         </button>
                     </div>
                 </div>
                 <p className="menu-group-desc mx-2">
                     {tmHint || (tmMode === "idle"
                         ? `你长时间不发消息时 TA 会主动来找你；不回复最多连发 ${IDLE_RECONNECT_MAX_CONSECUTIVE} 次，回复后重新开始计。每个角色一条规则。`
-                        : "每个角色同时仅保留一条，新建会替换旧的。关掉后台由服务端接管生成并推送（需开启离线推送）。")}
+                        : tmMode === "random_life"
+                            ? "在设定区间内随机挑时间，从角色的生活事件池抽选灵感发消息；支持记忆自动演化新事件、每日上限与防撞车冷却。每个角色一条规则。"
+                            : "每个角色同时仅保留一条，新建会替换旧的。关掉后台由服务端接管生成并推送（需开启离线推送）。")}
                 </p>
 
-                {(timedSchedules.length > 0 || idleRules.length > 0) && (
+                {(timedSchedules.length > 0 || idleRules.length > 0 || randomLifeRules.length > 0) && (
                     <>
                         <p className="menu-group-desc mx-2">已排期</p>
                         <div className="menu-group">
+                            {randomLifeRules.map(rule => {
+                                const charName = loadCharacters().find(c => c.id === rule.characterId)?.name ?? "未知角色";
+                                const todayCount = getEffectiveDailyCount(rule);
+                                const isEditingPool = editingPoolRuleId === rule.id;
+                                return (
+                                    <div key={rule.id} className="flex flex-col border-b border-[color-mix(in_srgb,var(--c-card-border)_20%,transparent)] last:border-b-0">
+                                        <div className="menu-item">
+                                            <div className="menu-label-group" style={{ minWidth: 0, flex: 1 }}>
+                                                <span className="menu-label">
+                                                    {charName} · 随机生活 {rule.minIntervalMinutes}~{rule.maxIntervalMinutes}分钟（今日 {todayCount}/{rule.dailyLimit}）
+                                                </span>
+                                                <span className="menu-desc" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                                    {rule.enabled ? `下次约 ${formatFireAt(rule.nextFireAt)} · 事件池 ${rule.eventPool.length} 条` : "已暂停"}
+                                                </span>
+                                            </div>
+                                            <div className="flex items-center gap-1.5 shrink-0">
+                                                <button
+                                                    className="ui-btn ui-btn-outline py-1 px-2.5 ts-12"
+                                                    onClick={() => setEditingPoolRuleId(isEditingPool ? null : rule.id)}
+                                                >
+                                                    {isEditingPool ? "收起池" : "事件池"}
+                                                </button>
+                                                <button
+                                                    className="ui-btn ui-btn-outline py-1 px-2.5 ts-12"
+                                                    onClick={() => void handleToggleRandomLifeRule(rule)}
+                                                >
+                                                    {rule.enabled ? "暂停" : "开启"}
+                                                </button>
+                                                <button
+                                                    className="ui-btn ui-btn-outline py-1 px-2.5 ts-12"
+                                                    style={{ color: "var(--c-danger)" }}
+                                                    onClick={() => handleDeleteRandomLifeRule(rule)}
+                                                >
+                                                    删除
+                                                </button>
+                                            </div>
+                                        </div>
+                                        {isEditingPool && (
+                                            <div className="px-4 pb-3 pt-1 flex flex-col gap-2 bg-black/[0.02]">
+                                                <div className="flex items-center justify-between gap-2">
+                                                    <span className="ts-11 text-[var(--c-text)] opacity-70">
+                                                        事件灵感池（{rule.eventPool.length} 条 · 冷却 {rule.cooldownMinutes} 分钟）
+                                                    </span>
+                                                    <button
+                                                        type="button"
+                                                        className="ui-btn ui-btn-outline py-1 px-2.5 ts-11"
+                                                        disabled={evolvingRuleId === rule.id}
+                                                        onClick={() => void handleEvolvePoolNow(rule)}
+                                                    >
+                                                        {evolvingRuleId === rule.id ? "构思中..." : "按记忆补充灵感"}
+                                                    </button>
+                                                </div>
+                                                <div className="flex gap-2">
+                                                    <input
+                                                        type="text"
+                                                        className="ui-input flex-1 ts-12"
+                                                        placeholder="新增生活触发场景，如：路过花店看到很适合你的向日葵"
+                                                        value={newPoolEventText}
+                                                        onChange={e => setNewPoolEventText(e.target.value)}
+                                                        onKeyDown={e => {
+                                                            if (e.key === "Enter") {
+                                                                e.preventDefault();
+                                                                handleAddPoolItem(rule.id);
+                                                            }
+                                                        }}
+                                                    />
+                                                    <button
+                                                        type="button"
+                                                        className="ui-btn ui-btn-soft-action px-3 ts-12 shrink-0"
+                                                        onClick={() => handleAddPoolItem(rule.id)}
+                                                    >
+                                                        添加
+                                                    </button>
+                                                </div>
+                                                <div className="flex flex-col gap-1.5 max-h-[220px] overflow-y-auto">
+                                                    {rule.eventPool.map(item => (
+                                                        <div key={item.id} className="flex items-center justify-between gap-2 rounded-lg bg-[var(--c-card)] px-2.5 py-1.5">
+                                                            <div className="min-w-0 flex-1">
+                                                                <span className="ts-11 px-1.5 py-0.5 rounded bg-black/5 mr-1.5 opacity-70">
+                                                                    {item.source === "ai" ? "记忆" : item.source === "user" ? "自建" : "预设"}
+                                                                </span>
+                                                                <span className="ts-12 text-[var(--c-text)] break-all">{item.text}</span>
+                                                            </div>
+                                                            <button
+                                                                type="button"
+                                                                className="ui-bare-btn ts-11 shrink-0"
+                                                                style={{ color: "var(--c-danger)" }}
+                                                                onClick={() => handleRemovePoolItem(rule.id, item.id)}
+                                                            >
+                                                                移除
+                                                            </button>
+                                                        </div>
+                                                    ))}
+                                                </div>
+                                            </div>
+                                        )}
+                                    </div>
+                                );
+                            })}
                             {idleRules.map(rule => {
                                 const charName = loadCharacters().find(c => c.id === rule.characterId)?.name ?? "未知角色";
                                 const hours = Math.floor(rule.intervalMinutes / 60);

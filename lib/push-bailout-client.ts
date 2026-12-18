@@ -31,6 +31,16 @@ import {
     removeIdleReconnectRule,
     type IdleReconnectRule,
 } from "./idle-reconnect-storage";
+import {
+    getEffectiveDailyCount,
+    getLastProactiveContactAt,
+    loadRandomLifeEventRules,
+    pickNextDelayMs,
+    pickRandomEventItem,
+    removeRandomLifeEventRule,
+    updateRandomLifeEventRule,
+    type RandomLifeEventRule,
+} from "./random-life-event-storage";
 import { loadCharacters } from "./character-storage";
 import type { RegexConfig } from "./settings-types";
 import type { LLMMessage } from "./llm-prompt-assembler";
@@ -575,10 +585,14 @@ export async function suspendBailoutsForCall(sessionId: string): Promise<void> {
     if (!bailoutEnabled()) return;
     await cancelBailoutPrefix(`followup:${sessionId}:`);
     cancelBailoutKey(`reply:${sessionId}`);
-    // 冷场重连的键是 idle:<ruleId>:<序号>，不带会话 id，得按规则找到它
+    // 冷场重连与随机生活主动消息的键都带 ruleId 而非 sessionId，按规则找到并撤销
     for (const rule of loadIdleReconnectRules()) {
         if (rule.sessionId !== sessionId) continue;
         await cancelBailoutPrefix(`idle:${rule.id}:`);
+    }
+    for (const rule of loadRandomLifeEventRules()) {
+        if (rule.sessionId !== sessionId) continue;
+        await cancelBailoutPrefix(`randlife:${rule.id}:`);
     }
 }
 
@@ -618,9 +632,12 @@ export async function armIdleReconnectBailout(rule: IdleReconnectRule): Promise<
         }
 
         const intervalMs = Math.max(1, rule.intervalMinutes) * 60_000;
+        const lastProactiveAt = getLastProactiveContactAt(rule.characterId);
+        const proactiveCooldownMs = 15 * 60_000;
         const nextDueAt = Math.max(
             lastUserAt + intervalMs,
             rule.lastFiredAt ? rule.lastFiredAt + intervalMs : 0,
+            lastProactiveAt ? lastProactiveAt + proactiveCooldownMs : 0,
             rule.suppressedUntil ?? 0,
         );
         const fireAt = Math.max(nextDueAt, Date.now() + 30_000);
@@ -689,6 +706,147 @@ export async function armIdleReconnectBailout(rule: IdleReconnectRule): Promise<
         return { ok: true };
     } catch (err) {
         console.warn("[PushBailout] idle reconnect arm failed:", err);
+        return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+    }
+}
+
+/**
+ * 随机生活主动消息兜底：在 [minIntervalMinutes, maxIntervalMinutes] 随机时间点
+ * 从角色事件池抽选一个生活事件，预约服务端生成；触发后由服务端按随机区间续排下一发。
+ */
+export async function armRandomLifeEventBailout(rule: RandomLifeEventRule): Promise<BailoutArmResult> {
+    if (!bailoutEnabled()) return { ok: false, reason: "当前环境不支持服务端离线预约" };
+    if (!rule.enabled) {
+        await cancelBailoutPrefix(`randlife:${rule.id}:`);
+        return { ok: false, reason: "规则已关闭" };
+    }
+    try {
+        if (!(await hasAccountPushSubscription())) return { ok: false, reason: "当前账号没有可用的离线推送订阅" };
+        const session = loadChatSessions().find(s => s.id === rule.sessionId);
+        if (!session || session.isGroup || resolveSessionCharacterId(session) !== rule.characterId) {
+            return { ok: false, reason: "找不到对应的单聊会话" };
+        }
+        if (isCallActiveForSession(session.id)) return { ok: false, reason: "会话正在通话中" };
+
+        const now = Date.now();
+        const todayCount = getEffectiveDailyCount(rule, now);
+        if (todayCount >= rule.dailyLimit) {
+            await cancelBailoutPrefix(`randlife:${rule.id}:`);
+            return { ok: false, reason: "今日随机生活主动消息已达上限" };
+        }
+
+        const history = loadChatMessages(session.id);
+        const lastUser = [...history].reverse().find(m => m.role === "user");
+        const lastUserAt = lastUser ? new Date(lastUser.createdAt).getTime() : rule.createdAt;
+        const causalSnapshot = lastUser
+            ? { lastUserMessageId: lastUser.id, lastUserMessageAt: lastUser.createdAt }
+            : null;
+
+        let workingRule = rule;
+        if (!workingRule.nextFireAt || workingRule.nextFireAt <= now - 12 * 3600_000) {
+            const delayMs = pickNextDelayMs(workingRule.minIntervalMinutes, workingRule.maxIntervalMinutes);
+            const nextEvt = pickRandomEventItem(workingRule.eventPool, workingRule.lastEventId);
+            workingRule = updateRandomLifeEventRule(workingRule.id, (curr) => ({
+                ...curr,
+                nextFireAt: now + delayMs,
+                nextEventText: nextEvt?.text ?? curr.nextEventText ?? "",
+            }), { notifyBailout: false }) ?? workingRule;
+        }
+
+        const cooldownMs = Math.max(0, workingRule.cooldownMinutes) * 60_000;
+        const lastProactiveAt = getLastProactiveContactAt(workingRule.characterId);
+        const fireAt = Math.max(
+            workingRule.nextFireAt,
+            lastProactiveAt ? lastProactiveAt + cooldownMs : 0,
+            workingRule.suppressedUntil ?? 0,
+            now + 30_000,
+        );
+        if (isWithinPushQuietHours(fireAt)) {
+            await cancelBailoutPrefix(`randlife:${workingRule.id}:`);
+            return { ok: false, reason: "触发时间落在推送安静时段内" };
+        }
+
+        const chosenEvent = (workingRule.nextEventText
+            ? workingRule.eventPool.find(item => item.text === workingRule.nextEventText)
+            : null) ?? pickRandomEventItem(workingRule.eventPool, workingRule.lastEventId);
+        const eventText = chosenEvent?.text?.trim() || "突然想到一个日常小事，随手和对方分享两句";
+        if (chosenEvent && chosenEvent.text !== workingRule.nextEventText) {
+            workingRule = updateRandomLifeEventRule(workingRule.id, (curr) => ({
+                ...curr,
+                nextEventText: eventText,
+            }), { notifyBailout: false }) ?? workingRule;
+        }
+
+        const elapsedMinutes = Math.max(1, Math.round((fireAt - lastUserAt) / 60000));
+        const { llmMessages, character, config, preset, regexes, userIdentity } = await buildChatPromptMessages(
+            session,
+            history,
+            {
+                appTags: ["chat", "text", "random_life_event"],
+                timedWakeElapsedMinutes: elapsedMinutes,
+                timedWakeIntent: eventText,
+            },
+        );
+        maybeAppendCallInvite(llmMessages, workingRule.characterId);
+        maybeAppendShortcutCapability(llmMessages, { continuationAvailable: true });
+        const weixinBotId = maybeAppendWeixinChannel(llmMessages, workingRule.characterId);
+        const request = buildProviderRequest(config, preset, toLlmRequestMessages(llmMessages));
+        const shortcutContinuation = buildOfflineShortcutContinuation(llmMessages, messages => {
+            const req = buildProviderRequest(config, preset, toLlmRequestMessages(messages));
+            return { url: req.url, headers: req.headers, body: req.body, providerKind: req.providerKind };
+        }, config.enableImageRecognition === true);
+
+        const remainingToday = Math.max(0, workingRule.dailyLimit - todayCount - 1);
+        const minIntervalMs = Math.max(1, workingRule.minIntervalMinutes) * 60_000;
+        const maxIntervalMs = Math.max(minIntervalMs, workingRule.maxIntervalMinutes * 60_000);
+        const triggerKey = `randlife:${workingRule.id}:${todayCount}`;
+        const posted = await postBailoutJob({
+            triggerKey,
+            kind: "timed_task",
+            executeAtMs: fireAt + 15_000,
+            request,
+            notifyTitle: character.name,
+            weixinBotId,
+            shortcutContinuation,
+            merge: {
+                sessionId: session.id,
+                prevCount: 0,
+                regexes,
+                characterName: character.name,
+                userName: userIdentity?.name ?? "用户",
+                appId: "chat",
+                appTags: ["chat", "text", "random_life_event"],
+                armAt: new Date(fireAt).toISOString(),
+                ...(causalSnapshot
+                    ? {
+                        snapshotLastUserMessageId: causalSnapshot.lastUserMessageId,
+                        snapshotLastUserMessageAt: causalSnapshot.lastUserMessageAt,
+                    }
+                    : {}),
+                randomLifeEvent: {
+                    ruleId: workingRule.id,
+                    eventId: chosenEvent?.id,
+                    firedAt: fireAt,
+                },
+                ...(remainingToday > 0
+                    ? {
+                        idleRepeat: {
+                            intervalMs: Math.round((minIntervalMs + maxIntervalMs) / 2),
+                            minIntervalMs,
+                            maxIntervalMs,
+                            remaining: remainingToday,
+                            quietWin: buildQuietWindowMeta(),
+                        },
+                    }
+                    : {}),
+            },
+        });
+        if (!posted) return { ok: false, reason: "服务端预约接口没有确认成功" };
+        void cancelBailoutPrefix(`randlife:${workingRule.id}:`, triggerKey);
+        bgSetTimeout(() => void cancelBailoutPrefix(`randlife:${workingRule.id}:`, triggerKey), 10_000);
+        return { ok: true };
+    } catch (err) {
+        console.warn("[PushBailout] random life event arm failed:", err);
         return { ok: false, reason: err instanceof Error ? err.message : String(err) };
     }
 }
@@ -839,6 +997,13 @@ export async function refreshScheduledBailouts(): Promise<void> {
             console.warn(result.ok
                 ? `[PushBailout] 冷场重连已挂上：${rule.id}`
                 : `[PushBailout] 冷场重连未挂上：${rule.id} — ${result.reason}`);
+        }
+        for (const rule of loadRandomLifeEventRules()) {
+            if (!rule.enabled) continue;
+            const result = await armRandomLifeEventBailout(rule);
+            console.warn(result.ok
+                ? `[PushBailout] 随机生活主动消息已挂上：${rule.id}`
+                : `[PushBailout] 随机生活主动消息未挂上：${rule.id} — ${result.reason}`);
         }
         await armPeriodCareBailouts();
     } finally {
@@ -992,7 +1157,13 @@ export async function stopCharacterScheduledActivity(
             removeTimedWakeSchedule(schedule.id);
             localCleared += 1;
         }
-        // ④ 经期关怀：键里带角色 id
+        // ④ 随机生活主动消息：停用规则并撤销服务端排期
+        for (const rule of loadRandomLifeEventRules().filter(item => item.characterId === characterId)) {
+            await cancelBailoutPrefix(`randlife:${rule.id}:`);
+            removeRandomLifeEventRule(rule.id);
+            localCleared += 1;
+        }
+        // ⑤ 经期关怀：键里带角色 id
         await cancelBailoutPrefix(`periodcare:${characterId}:`);
         return { ok: true, localCleared };
     } catch (err) {

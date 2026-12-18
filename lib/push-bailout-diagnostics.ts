@@ -11,9 +11,11 @@
 // 副作用与正常刷新一致（成功即幂等覆盖同一 triggerKey 的预约），只多出诊断文本。
 
 import { loadIdleReconnectRules } from "./idle-reconnect-storage";
+import { loadRandomLifeEventRules } from "./random-life-event-storage";
 import {
     armIdleReconnectBailout,
     armPeriodCareBailouts,
+    armRandomLifeEventBailout,
     armTimedWakeBailout,
 } from "./push-bailout-client";
 import { hasAccountPushSubscription, isShellEnvironment, loadPushQuietHours } from "./push-client";
@@ -67,6 +69,21 @@ export async function diagnoseScheduledBailouts(): Promise<string> {
     for (const rule of rules) {
         try {
             const result = await armIdleReconnectBailout(rule);
+            lines.push(result.ok
+                ? ` ✓ ${rule.id} 已挂上服务端预约`
+                : ` ✗ ${rule.id} 未挂上：${result.reason}`);
+        } catch (error) {
+            lines.push(` ✗ ${rule.id} 抛出异常：${error instanceof Error ? error.message : String(error)}`);
+        }
+    }
+
+    // ── 随机生活主动消息 ──
+    const randomLifeRules = loadRandomLifeEventRules();
+    lines.push("");
+    lines.push(`随机生活主动消息规则：${randomLifeRules.length} 条`);
+    for (const rule of randomLifeRules) {
+        try {
+            const result = await armRandomLifeEventBailout(rule);
             lines.push(result.ok
                 ? ` ✓ ${rule.id} 已挂上服务端预约`
                 : ` ✗ ${rule.id} 未挂上：${result.reason}`);

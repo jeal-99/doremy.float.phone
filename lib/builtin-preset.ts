@@ -76,6 +76,7 @@ export function createBuiltinPreset(): PresetConfig {
             { identifier: "chat_timed_wake", enabled: true },
             { identifier: "chat_user_timed_wake", enabled: true },
             { identifier: "chat_idle_reconnect", enabled: true },
+            { identifier: "chat_random_life_event", enabled: true },
             { identifier: "chat_period_care", enabled: true },
             { identifier: "chat_voice_format", enabled: true },
             { identifier: "chat_video_format", enabled: true },

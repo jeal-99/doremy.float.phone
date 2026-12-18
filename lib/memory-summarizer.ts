@@ -234,6 +234,23 @@ export async function runSummarizationPipeline(
         }
     }
 
+    // 日常记忆总结完成后，顺手为开启了自动构思的「随机生活主动消息」规则补充新灵感
+    if (typeof window !== "undefined") {
+        void (async () => {
+            try {
+                const [{ loadRandomLifeEventRules }, { evolveRandomLifeIdeasForRule }] = await Promise.all([
+                    import("./random-life-event-storage"),
+                    import("./random-life-event-evolver"),
+                ]);
+                for (const rule of loadRandomLifeEventRules()) {
+                    if (rule.characterId === characterId && rule.enabled && rule.autoEvolveFromMemory) {
+                        await evolveRandomLifeIdeasForRule(rule, { force: false });
+                    }
+                }
+            } catch { /* 静默降级，不影响记忆总结主流程 */ }
+        })();
+    }
+
     console.log(`[MemorySummarizer] Summarized ${allEntries.length} entries`);
     return { success: true };
 }

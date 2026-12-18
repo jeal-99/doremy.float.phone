@@ -8,7 +8,7 @@ import { stripHallucinatedTimestamps } from "./llm-provider-adapter";
 import { MacroEngine } from "./macro-engine";
 import { getActiveAppTags } from "./content-tag-utils";
 import { parseLifeOutput } from "./life/life-output";
-import { loadChatMessages, loadChatSessions, reindexSessionMessageOrdersByTime } from "./chat-storage";
+import { loadChatMessages, loadChatSessions, reindexSessionMessageOrdersByTime, resolveSessionCharacterId } from "./chat-storage";
 import { hasAccountPushSubscription, isShellEnvironment } from "./push-client";
 import { isPersonalPushCloudActive, loadPersonalPushCloudState, personalPushFetch } from "./personal-push-cloud";
 import { removeTimedWakeSchedule } from "./timed-wake-storage";
@@ -328,7 +328,24 @@ export async function consumeServerOutbox(options?: { silent?: boolean; force?: 
                     const idleMeta = (meta as { idleReconnect?: { ruleId?: string; firedAt?: number } }).idleReconnect;
                     if (idleMeta?.ruleId) {
                         const { markIdleReconnectFired } = await import("./idle-reconnect-storage");
-                        markIdleReconnectFired(idleMeta.ruleId, typeof idleMeta.firedAt === "number" ? idleMeta.firedAt : Date.now());
+                        const { recordProactiveContactAt } = await import("./random-life-event-storage");
+                        const idleFiredAt = typeof idleMeta.firedAt === "number" ? idleMeta.firedAt : Date.now();
+                        markIdleReconnectFired(idleMeta.ruleId, idleFiredAt);
+                        const idleCharId = resolveSessionCharacterId(session);
+                        if (idleCharId) recordProactiveContactAt(idleCharId, idleFiredAt);
+                    }
+                    const randomLifeMeta = (meta as { randomLifeEvent?: { ruleId?: string; eventId?: string; firedAt?: number } }).randomLifeEvent;
+                    if (randomLifeMeta?.ruleId) {
+                        const { markRandomLifeEventFired, recordProactiveContactAt } = await import("./random-life-event-storage");
+                        const rlFiredAt = typeof randomLifeMeta.firedAt === "number" ? randomLifeMeta.firedAt : Date.now();
+                        const updatedRl = markRandomLifeEventFired(randomLifeMeta.ruleId, rlFiredAt, randomLifeMeta.eventId);
+                        const rlCharId = updatedRl?.characterId || resolveSessionCharacterId(session);
+                        if (rlCharId) recordProactiveContactAt(rlCharId, rlFiredAt);
+                        if (updatedRl?.autoEvolveFromMemory) {
+                            void import("./random-life-event-evolver")
+                                .then(mod => mod.evolveRandomLifeIdeasForRule(updatedRl, { force: false }))
+                                .catch(() => undefined);
+                        }
                     }
 
                     if (followUpIndex && existingMessages.some(m => m.role === "assistant" && m.followUpIndex === followUpIndex)) {

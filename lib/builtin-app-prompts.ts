@@ -200,7 +200,23 @@ const FOCUS_COMPANION_PROACTIVE_PROMPT = [
     "这两种标记一次回复最多写一个，写了他那边会看到一张卡。",
 ].join("\n");
 
-const APP_PROMPT_DEFINITIONS: Array<{ identifier: string; name: string; content: string; tags: string[] }> = [
+const RANDOM_LIFE_EVENT_PROMPT = [
+    "<random_life_event_instruction>",
+    "{{timeContext}}",
+    "当前正在进行的日程：{{当前日程}}",
+    "现在触发一次「随机生活主动消息」：距离{{user}}上一次发言已经过了约 {{timedWakeElapsedMinutes}} 分钟。",
+    "此刻角色生活里冒出来的念头/小事件灵感是：{{timedWakeIntent}}",
+    "",
+    "请结合{{char}}的人设、性格、当前时间与日程、你们的关系以及近期聊天与记忆，自然地以{{char}}的口吻给{{user}}发消息。",
+    "要求：",
+    "- 把上面的灵感当成自然发生的生活触发点去发挥，不要生硬复述或照抄原文，也不要说“随机事件/系统提示”。",
+    "- 如果近期有未聊完的事或记忆里的共同习惯，可以顺手自然带出来；也可以单纯分享当下的生活小瞬间、顺便问问{{user}}在干嘛。",
+    "- 保持微信体碎片化短句节奏，遵循chat_output_format的格式。",
+    "{{statusRegionExampleLine}}",
+    "</random_life_event_instruction>",
+].join("\n");
+
+const APP_PROMPT_DEFINITIONS: Array<{ identifier: string; name: string; role?: "system" | "user"; content: string; tags: string[] }> = [
     { identifier: "life_scene_output_contract", name: "◇ 生活现场输出协议", content: LIFE_SCENE_OUTPUT_CONTRACT_PROMPT, tags: ["life", "turn"] },
     { identifier: "life_scene_behavior", name: "◇ 生活现场行为规则", content: LIFE_BEHAVIOR_PROMPT, tags: ["life", "turn"] },
     { identifier: "life_scene_tools", name: "◇ 生活现场工具规则", content: LIFE_TOOL_PROMPT, tags: ["life", "turn", "tools"] },
@@ -216,6 +232,7 @@ const APP_PROMPT_DEFINITIONS: Array<{ identifier: string; name: string; content:
     { identifier: "reality_bridge_offline_library", name: "◇ 现实桥离线回复库", content: REALITY_BRIDGE_OFFLINE_LIBRARY_PROMPT, tags: ["reality_bridge", "offline_library"] },
     { identifier: "phone_widget_status", name: "◇ 桌面小组件状态", content: PHONE_WIDGET_STATUS_PROMPT, tags: ["phone_widget", "status"] },
     { identifier: "focus_companion_proactive", name: "◇ 专注陪伴·主动推进", content: FOCUS_COMPANION_PROACTIVE_PROMPT, tags: ["chat", "text"] },
+    { identifier: "chat_random_life_event", name: "▸ 随机生活主动消息", role: "user", content: RANDOM_LIFE_EVENT_PROMPT, tags: ["chat", "random_life_event"] },
 ];
 
 export const BUILTIN_APP_PROMPT_IDENTIFIERS = APP_PROMPT_DEFINITIONS.map(item => item.identifier);
@@ -224,7 +241,7 @@ export function createBuiltinAppPrompts(): Prompt[] {
     return APP_PROMPT_DEFINITIONS.map(item => ({
         identifier: item.identifier,
         name: item.name,
-        role: "system",
+        role: item.role ?? "system",
         content: item.content,
         injection_position: 0,
         injection_depth: 0,

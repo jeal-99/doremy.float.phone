@@ -20,7 +20,7 @@ import {
 } from "./chat-storage";
 import type { ChatChannel, ChatMessage, StateValue } from "./chat-storage";
 import { generateChatCompletion, flattenCompletionResult } from "./chat-engine";
-import { armFollowUpBailout, armIdleReconnectBailout, cancelBailoutKey, cancelBailoutPrefix, cancelFollowUpBailout, startBailoutHeartbeat } from "./push-bailout-client";
+import { armFollowUpBailout, armIdleReconnectBailout, armRandomLifeEventBailout, cancelBailoutKey, cancelBailoutPrefix, cancelFollowUpBailout, startBailoutHeartbeat } from "./push-bailout-client";
 import { hasAccountPushSubscription, isWithinPushQuietHours } from "./push-client";
 import {
     IDLE_RECONNECT_MAX_CONSECUTIVE,
@@ -30,6 +30,18 @@ import {
     suppressIdleReconnectUntil,
     type IdleReconnectRule,
 } from "./idle-reconnect-storage";
+import {
+    getEffectiveDailyCount,
+    getLastProactiveContactAt,
+    loadRandomLifeEventRules,
+    markRandomLifeEventFired,
+    pickNextDelayMs,
+    pickRandomEventItem,
+    recordProactiveContactAt,
+    suppressRandomLifeEventUntil,
+    updateRandomLifeEventRule,
+    type RandomLifeEventRule,
+} from "./random-life-event-storage";
 import { loadFollowUpConfig } from "./settings-storage";
 import { beginTurn, type TurnHandle } from "./turn-coordinator";
 import { readLifeSceneForegroundLease } from "./life/life-scheduler-coordinator";
@@ -454,6 +466,7 @@ function pollSchedules() {
         pollTimedWakeSchedules(now);
         pollMenstrualPeriodCare(now);
         pollIdleReconnect(now);
+        pollRandomLifeEvents(now);
     } catch (e) {
         console.error("[FollowUp] pollSchedules error:", e);
     }
@@ -665,9 +678,12 @@ function pollIdleReconnect(now: number) {
         if (effectiveConsecutive >= IDLE_RECONNECT_MAX_CONSECUTIVE) continue;
 
         const intervalMs = Math.max(1, rule.intervalMinutes) * 60_000;
+        const lastProactiveAt = getLastProactiveContactAt(rule.characterId);
+        const proactiveCooldownMs = 15 * 60_000;
         const nextDueAt = Math.max(
             lastUserAt + intervalMs,
             rule.lastFiredAt ? rule.lastFiredAt + intervalMs : 0,
+            lastProactiveAt ? lastProactiveAt + proactiveCooldownMs : 0,
             rule.suppressedUntil ?? 0,
         );
         if (now < nextDueAt) continue;
@@ -786,7 +802,9 @@ async function fireIdleReconnect(rule: IdleReconnectRule, lastUserAt: number) {
             undefined,
             latestMessages,
         );
-        markIdleReconnectFired(rule.id, Date.now());
+        const firedAt = Date.now();
+        markIdleReconnectFired(rule.id, firedAt);
+        recordProactiveContactAt(rule.characterId, firedAt);
         if (hasVisible) scheduleFollowUp(session.id, 0, stateValues);
         window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: session.id } }));
 
@@ -805,6 +823,143 @@ async function fireIdleReconnect(rule: IdleReconnectRule, lastUserAt: number) {
         backgroundGeneratingSessions.delete(rule.sessionId);
         cancelledBackgroundSessions.delete(rule.sessionId);
         idleReconnectFiringSet.delete(rule.id);
+    }
+}
+
+// ── 随机生活主动消息：在随机时间区间内抽选生活事件池灵感主动发起聊天 ──
+
+const randomLifeEventFiringSet = new Set<string>();
+let lastRandomLifePollAt = 0;
+const RANDOM_LIFE_POLL_INTERVAL_MS = 60_000;
+
+function pollRandomLifeEvents(now: number) {
+    if (now - lastRandomLifePollAt < RANDOM_LIFE_POLL_INTERVAL_MS) return;
+    lastRandomLifePollAt = now;
+
+    for (const rule of loadRandomLifeEventRules()) {
+        if (!rule.enabled) continue;
+        if (randomLifeEventFiringSet.has(rule.id)) continue;
+        if (firingSet.has(rule.sessionId)) continue;
+        if (loadAllFollowUpSchedules().some(sched => sched.sessionId === rule.sessionId)) continue;
+        if (getEffectiveDailyCount(rule, now) >= rule.dailyLimit) continue;
+
+        const cooldownMs = Math.max(0, rule.cooldownMinutes) * 60_000;
+        const lastProactiveAt = getLastProactiveContactAt(rule.characterId);
+        const dueAt = Math.max(
+            rule.nextFireAt || 0,
+            lastProactiveAt ? lastProactiveAt + cooldownMs : 0,
+            rule.suppressedUntil ?? 0,
+        );
+        if (now < dueAt) continue;
+        if (now < scheduledOutboxGraceUntil) continue;
+        if (isWithinPushQuietHours(now)) continue;
+
+        console.log(`[RandomLifeEvent] Firing for session=${rule.sessionId}, character=${rule.characterId}`);
+        void fireRandomLifeEvent(rule);
+    }
+}
+
+async function fireRandomLifeEvent(rule: RandomLifeEventRule) {
+    randomLifeEventFiringSet.add(rule.id);
+    let turn: TurnHandle | null = null;
+    try {
+        const session = loadChatSessions().find(s => s.id === rule.sessionId);
+        if (!session || session.isGroup || resolveSessionCharacterId(session) !== rule.characterId) return;
+        if (isLifeCharacterSleeping(session.id)) {
+            const retryAt = Date.now() + 30 * 60_000;
+            const deferred = updateRandomLifeEventRule(rule.id, curr => ({
+                ...curr,
+                nextFireAt: Math.max(curr.nextFireAt, retryAt),
+            }));
+            if (deferred) void armRandomLifeEventBailout(deferred);
+            return;
+        }
+        turn = beginTurn({ kind: "random_life_event", characterId: rule.characterId, sessionId: session.id });
+        if (!turn) return;
+
+        // 优先让服务端处理（若账号有离线订阅且已触发），避免同轮在通知与聊天里生成两套文本
+        const assistantBefore = loadChatMessages(session.id).filter(m => m.role === "assistant").length;
+        if (await awaitServerGenerated(session.id, assistantBefore, ACTIVE_MESSAGE_SERVER_GRACE_MS)) {
+            window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: session.id } }));
+            return;
+        }
+        if (turn.signal.aborted || !turn.isCurrent()) return;
+
+        void cancelBailoutPrefix(`randlife:${rule.id}:`);
+
+        const latestMessages = loadChatMessages(session.id);
+        const lastUser = [...latestMessages].reverse().find(m => m.role === "user");
+        const lastUserAt = lastUser ? new Date(lastUser.createdAt).getTime() : rule.createdAt;
+        const elapsedMinutes = Math.max(1, Math.round((Date.now() - lastUserAt) / 60000));
+        const chosenEvent = (rule.nextEventText
+            ? rule.eventPool.find(item => item.text === rule.nextEventText)
+            : null) ?? pickRandomEventItem(rule.eventPool, rule.lastEventId);
+        const eventText = chosenEvent?.text?.trim() || "突然想到一个日常小事，随手和对方分享两句";
+
+        backgroundGeneratingSessions.add(session.id);
+        window.dispatchEvent(new CustomEvent("followup-started", { detail: { sessionId: session.id } }));
+
+        const rounds = await generateBackgroundCompletionRounds(
+            session,
+            latestMessages,
+            {
+                appTags: ["chat", "text", "random_life_event"],
+                timedWakeElapsedMinutes: elapsedMinutes,
+                timedWakeIntent: eventText,
+                signal: turn.signal,
+            },
+        );
+
+        if (isBackgroundGenerationCancelled(session.id) || turn.signal.aborted || !turn.isCurrent()) {
+            const delayMs = pickNextDelayMs(rule.minIntervalMinutes, rule.maxIntervalMinutes);
+            const suppressed = suppressRandomLifeEventUntil(rule.id, Date.now() + delayMs);
+            if (suppressed) void armRandomLifeEventBailout(suppressed);
+            window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: session.id } }));
+            return;
+        }
+
+        // 生成期间如果用户正好新发了消息或进入安静时段，则放弃本轮以免插话撞车
+        const newestUserMessage = [...loadChatMessages(session.id)].reverse().find(message => message.role === "user");
+        const newestUserAt = newestUserMessage ? Date.parse(newestUserMessage.createdAt) : 0;
+        if ((newestUserAt > lastUserAt && newestUserAt > Date.now() - 120_000) || isWithinPushQuietHours(Date.now())) {
+            window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: session.id } }));
+            return;
+        }
+
+        const { hasVisible, stateValues } = await saveBackgroundCompletionRounds(
+            rounds,
+            session.id,
+            0,
+            undefined,
+            latestMessages,
+        );
+        const firedAt = Date.now();
+        const updatedRule = markRandomLifeEventFired(rule.id, firedAt, chosenEvent?.id);
+        recordProactiveContactAt(rule.characterId, firedAt);
+        if (hasVisible) scheduleFollowUp(session.id, 0, stateValues);
+        window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: session.id } }));
+
+        // 顺手基于记忆与最近聊天构思新生活灵感（异步静默，不影响本轮）
+        if (updatedRule?.autoEvolveFromMemory) {
+            void import("./random-life-event-evolver")
+                .then(mod => mod.evolveRandomLifeIdeasForRule(updatedRule, { force: false }))
+                .catch(() => undefined);
+        }
+        if (updatedRule && getEffectiveDailyCount(updatedRule, firedAt) < updatedRule.dailyLimit) {
+            void armRandomLifeEventBailout(updatedRule);
+        }
+    } catch (error: unknown) {
+        if (turn?.signal.aborted) {
+            window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: rule.sessionId } }));
+            return;
+        }
+        console.error("[RandomLifeEvent] Error:", error);
+        window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: rule.sessionId } }));
+    } finally {
+        turn?.end();
+        backgroundGeneratingSessions.delete(rule.sessionId);
+        cancelledBackgroundSessions.delete(rule.sessionId);
+        randomLifeEventFiringSet.delete(rule.id);
     }
 }
 
@@ -889,8 +1044,8 @@ async function fireTimedWake(sched: TimedWakeSchedule) {
             latestMessages,
         );
         console.log(`[TimedWake] Result: hasVisible=${hasVisible}`);
-
         if (hasVisible) {
+            recordProactiveContactAt(sched.characterId, Date.now());
             scheduleFollowUp(session.id, 0, stateValues);
         }
 
