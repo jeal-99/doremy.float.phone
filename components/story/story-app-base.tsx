@@ -68,12 +68,14 @@ import {
   deleteStorySessions,
   getStorySessionOwnerKey,
   hydrateStoryStorage,
+  insertStoryBranchAt,
   loadStoryGroups,
   loadStoryMessages,
   loadStorySessions,
   loadStorySessionsForOwner,
   loadStorySchemeRepository,
   pushStoryMessage,
+  reorderStorySessions,
   resolveActiveQuickInputScheme,
   saveStorySchemeRepository,
   STORY_DEFAULT_QUICK_INPUT_OPTIONS,
@@ -1158,21 +1160,62 @@ export function StoryApp({ onClose }: StoryAppProps) {
     activateStorySession(session);
   }
 
-  function handleStoryBranchCreate(input: { name: string; inheritRecentMemory: boolean; independentStory: boolean; memorySettings: StoryMemorySettings }) {
+  function handleStoryBranchCreate(input: {
+    name: string;
+    inheritRecentMemory: boolean;
+    independentStory: boolean;
+    memorySettings: StoryMemorySettings;
+    insertIndex?: number;
+    storyTimeLabel?: string;
+    initialContent?: string;
+  }) {
     if (!activeOwnerId || !activeCharacterId) return;
-    const mainSession = loadStorySessionsForOwner(activeOwnerType, activeOwnerId).find((session) => (session.branchId || "main") === "main") || currentSession || undefined;
-    const session = createOrGetStorySession(activeCharacterId, {
-      ownerType: activeOwnerType,
-      ownerId: activeOwnerId,
-      participantIds: activeGroup?.characterIds || [activeCharacterId],
-      branchId: `branch_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-      branchName: input.name,
-      inheritRecentMemory: input.inheritRecentMemory,
-      independentStory: input.independentStory,
-      memorySettings: input.memorySettings,
-      baseSession: mainSession,
-    });
-    activateStorySession(session);
+    const ownerSessionsList = loadStorySessionsForOwner(activeOwnerType, activeOwnerId);
+    const mainSession = ownerSessionsList.find((session) => (session.branchId || "main") === "main") || currentSession || undefined;
+    const branchId = `branch_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const session = typeof input.insertIndex === "number"
+      ? insertStoryBranchAt(activeCharacterId, input.insertIndex, {
+        ownerType: activeOwnerType,
+        ownerId: activeOwnerId,
+        participantIds: activeGroup?.characterIds || [activeCharacterId],
+        branchId,
+        branchName: input.name,
+        inheritRecentMemory: input.inheritRecentMemory,
+        independentStory: input.independentStory,
+        memorySettings: input.memorySettings,
+        baseSession: mainSession,
+      })
+      : createOrGetStorySession(activeCharacterId, {
+        ownerType: activeOwnerType,
+        ownerId: activeOwnerId,
+        participantIds: activeGroup?.characterIds || [activeCharacterId],
+        branchId,
+        branchName: input.name,
+        inheritRecentMemory: input.inheritRecentMemory,
+        independentStory: input.independentStory,
+        memorySettings: input.memorySettings,
+        baseSession: mainSession,
+      });
+    const trimmedLabel = input.storyTimeLabel?.trim();
+    const initialBody = input.initialContent?.trim();
+    if (trimmedLabel) {
+      updateStorySession(session.id, { storyTimeLabel: trimmedLabel, updatedAt: session.updatedAt });
+    }
+    if (initialBody) {
+      pushStoryMessage({
+        sessionId: session.id,
+        role: "assistant",
+        rawContent: initialBody,
+        renderedContent: initialBody,
+      });
+    }
+    const latestSession = loadStorySessions().find((item) => item.id === session.id) || session;
+    activateStorySession(latestSession);
+  }
+
+  function handleStorySessionsReorder(orderedSessionIds: string[]) {
+    reorderStorySessions(orderedSessionIds);
+    setStorageVersion((value) => value + 1);
   }
 
   function handleStoryBranchDelete(sessionIds: string[]) {
@@ -1834,6 +1877,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
           onBranchCreate={handleStoryBranchCreate}
           onBranchDelete={handleStoryBranchDelete}
           onSessionUpdate={handleStorySessionUpdate}
+          onSessionsReorder={handleStorySessionsReorder}
           onExportSession={handleExportStorySession}
           onExportAll={handleExportAllStories}
           onUiPrefsChange={(next) => applySessionUpdates({ uiPrefs: next })}

@@ -402,10 +402,14 @@ export type StorySession = {
   ownerId?: string;
   /** 多人剧情的全部参与角色；第一个角色作为 API/预设绑定的主角色。 */
   participantIds?: string[];
-  /** 同一见面对象下的剧情分页；main 固定为第一节主线。 */
+  /** 同一见面对象下的剧情分页；main 为主线，可通过目录拖动排序调整展示次序。 */
   branchId?: string;
   branchName?: string;
   branchOrder?: number;
+  /** 用户在目录时间线中手动标注或 AI 识别的时间标签（如「相遇前 · 初雪」）。 */
+  storyTimeLabel?: string;
+  /** 目录时间线是否锁定拖动排序（默认 true 锁定，解锁后可在主线与分线间拖动）。 */
+  timelineSortLocked?: boolean;
   createdAt?: string;
   /** 新分线是否允许读取创建前的最近记忆；开启后由 UI 锁定，避免反复改变语义。 */
   inheritRecentMemory?: boolean;
@@ -528,7 +532,9 @@ function normalizeStorySessions(sessions: StorySession[]): { items: StorySession
     const participantIds = ownerType === "group"
       ? Array.from(new Set((session.participantIds || [characterId]).map((value) => value.trim()).filter(Boolean)))
       : [characterId];
-    const branchOrder = branchId === "main" ? 0 : Math.max(1, session.branchOrder ?? 1);
+    const branchOrder = typeof session.branchOrder === "number" && Number.isFinite(session.branchOrder)
+      ? Math.max(0, Math.trunc(session.branchOrder))
+      : (branchId === "main" ? 0 : 1);
     const item: StorySession = {
       ...session,
       id,
@@ -911,6 +917,47 @@ export function updateStorySession(sessionId: string, updates: Partial<StorySess
   _sessionsCache[idx] = next;
   storyDb.sessions.put(next).catch(() => undefined);
   return next;
+}
+
+/** 批量重排同一见面对象下的剧情章节（包含主线与所有分线），保留原有更新时间避免扰动列表排序。 */
+export function reorderStorySessions(orderedSessionIds: string[]): void {
+  const changed: StorySession[] = [];
+  orderedSessionIds.forEach((id, index) => {
+    const idx = _sessionsCache.findIndex((session) => session.id === id);
+    if (idx === -1) return;
+    if (_sessionsCache[idx].branchOrder === index) return;
+    const next: StorySession = {
+      ..._sessionsCache[idx],
+      branchOrder: index,
+    };
+    _sessionsCache[idx] = next;
+    changed.push(next);
+  });
+  if (changed.length) {
+    storyDb.sessions.bulkPut(changed).catch(() => undefined);
+  }
+}
+
+/** 按指定顺序号插入新分线，并将后续章节的 branchOrder 顺延。 */
+export function insertStoryBranchAt(
+  characterId: string,
+  insertIndex: number,
+  options: CreateStorySessionOptions = {},
+): StorySession {
+  const ownerType: StoryOwnerType = options.ownerType === "group" ? "group" : "single";
+  const ownerId = options.ownerId?.trim() || characterId;
+  const ownerSessions = loadStorySessionsForOwner(ownerType, ownerId);
+  const clampedIndex = Math.max(0, Math.min(insertIndex, ownerSessions.length));
+  const created = createOrGetStorySession(characterId, {
+    ...options,
+    ownerType,
+    ownerId,
+    branchOrder: clampedIndex,
+  });
+  const nextOrderIds = ownerSessions.map((item) => item.id);
+  nextOrderIds.splice(clampedIndex, 0, created.id);
+  reorderStorySessions(nextOrderIds);
+  return _sessionsCache.find((item) => item.id === created.id) || created;
 }
 
 export function pushStoryMessage(

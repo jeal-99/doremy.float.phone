@@ -5,12 +5,17 @@ import {
   ChevronLeftIcon,
   ChevronRightIcon,
   ArrowDownTrayIcon,
+  LockClosedIcon,
+  LockOpenIcon,
   PlusIcon,
+  SparklesIcon,
   TrashIcon,
   XMarkIcon,
 } from "@heroicons/react/24/solid";
+import { GripVertical } from "lucide-react";
 import { Avatar } from "@/components/ui/primitives";
 import type { Character } from "@/lib/character-types";
+import { analyzeStoryTimelinePlacement } from "@/lib/story-engine";
 import { DEFAULT_STORY_MEMORY_SETTINGS, resolveStoryMemorySettings, type StoryGroup, type StorySession, type StoryMemorySettings } from "@/lib/story-storage";
 import { fileToUserAvatarDataUrl } from "@/lib/user-avatar-image";
 
@@ -19,6 +24,9 @@ export type StoryBranchCreateInput = {
   inheritRecentMemory: boolean;
   independentStory: boolean;
   memorySettings: StoryMemorySettings;
+  insertIndex?: number;
+  storyTimeLabel?: string;
+  initialContent?: string;
 };
 
 type StoryPaginationManagerProps = {
@@ -38,6 +46,7 @@ type StoryPaginationManagerProps = {
   onBranchCreate: (input: StoryBranchCreateInput) => void;
   onBranchDelete: (sessionIds: string[]) => void;
   onSessionUpdate: (sessionId: string, updates: Partial<StorySession>) => void;
+  onSessionsReorder: (orderedSessionIds: string[]) => void;
   onExportSession: (sessionId: string) => void;
   onExportAll: () => void;
 };
@@ -71,6 +80,14 @@ export function StoryPaginationManager(props: StoryPaginationManagerProps) {
   const [memorySettingsDraft, setMemorySettingsDraft] = useState<StoryMemorySettings>({ ...DEFAULT_STORY_MEMORY_SETTINGS, readableBranchIds: [], sharedMemoryTypes: [...DEFAULT_STORY_MEMORY_SETTINGS.sharedMemoryTypes] });
   const [deleteSelection, setDeleteSelection] = useState<string[]>([]);
   const [tagDraft, setTagDraft] = useState("");
+  const [insertIndexDraft, setInsertIndexDraft] = useState<number>(props.sessions.length);
+  const [storyTimeLabelDraft, setStoryTimeLabelDraft] = useState("");
+  const [initialContentDraft, setInitialContentDraft] = useState("");
+  const [analyzingPlacement, setAnalyzingPlacement] = useState(false);
+  const [placementHint, setPlacementHint] = useState("");
+  const [draggingSessionId, setDraggingSessionId] = useState<string | null>(null);
+  const [dropIndicator, setDropIndicator] = useState<{ sessionId: string; position: "before" | "after" } | null>(null);
+  const directoryListRef = useRef<HTMLDivElement>(null);
   const storyAvatarInputRef = useRef<HTMLInputElement>(null);
 
   const activeGroup = props.groups.find((group) => group.id === props.activeGroupId) || null;
@@ -106,18 +123,59 @@ export function StoryPaginationManager(props: StoryPaginationManagerProps) {
     setGroupModalOpen(false);
   };
 
-  const openNewBranch = () => {
+  const sortLocked = mainSession ? mainSession.timelineSortLocked !== false : true;
+
+  const toggleSortLock = () => {
+    if (!mainSession) return;
+    props.onSessionUpdate(mainSession.id, { timelineSortLocked: !sortLocked, updatedAt: mainSession.updatedAt });
+  };
+
+  const openNewBranch = (targetInsertIndex?: number) => {
     setEditingMemorySessionId(null);
     setBranchName("");
+    setStoryTimeLabelDraft("");
+    setInitialContentDraft("");
+    setPlacementHint("");
+    setInsertIndexDraft(typeof targetInsertIndex === "number" ? targetInsertIndex : props.sessions.length);
     setMemorySettingsDraft({ ...DEFAULT_STORY_MEMORY_SETTINGS, readableBranchIds: [], sharedMemoryTypes: [...DEFAULT_STORY_MEMORY_SETTINGS.sharedMemoryTypes] });
     setBranchModalOpen(true);
   };
 
   const openBranchMemorySettings = (session: StorySession) => {
     setEditingMemorySessionId(session.id);
-    setBranchName(session.branchName || "分线剧情");
+    setBranchName((session.branchId || "main") === "main" ? (session.branchName || "主线剧情") : (session.branchName || "分线剧情"));
+    setStoryTimeLabelDraft(session.storyTimeLabel || "");
+    setInitialContentDraft("");
+    setPlacementHint("");
     setMemorySettingsDraft(resolveStoryMemorySettings(session));
     setBranchModalOpen(true);
+  };
+
+  const handleAnalyzePlacement = async () => {
+    if (!props.activeCharacterId || analyzingPlacement) return;
+    setAnalyzingPlacement(true);
+    setPlacementHint("");
+    try {
+      const result = await analyzeStoryTimelinePlacement(props.activeCharacterId, {
+        articleTitle: branchName,
+        articleContent: initialContentDraft,
+        existingSessions: props.sessions,
+      });
+      setInsertIndexDraft(result.recommendedIndex);
+      if (result.suggestedTimeLabel && !storyTimeLabelDraft.trim()) {
+        setStoryTimeLabelDraft(result.suggestedTimeLabel);
+      }
+      const anchor = result.recommendedIndex === 0
+        ? "最前面（第 1 节之前）"
+        : result.recommendedIndex >= props.sessions.length
+          ? "最末尾"
+          : `第 ${result.recommendedIndex} 节之后`;
+      setPlacementHint(`${result.source === "ai" ? "AI 识别" : "规则识别"}建议放在「${anchor}」：${result.reason}`);
+    } catch {
+      setPlacementHint("识别未成功，请直接从下方选择插入位置。");
+    } finally {
+      setAnalyzingPlacement(false);
+    }
   };
 
   const createBranch = () => {
@@ -129,18 +187,90 @@ export function StoryPaginationManager(props: StoryPaginationManagerProps) {
       sharedMemoryTypes: [...memorySettingsDraft.sharedMemoryTypes],
     };
     if (editingMemorySessionId) {
-      props.onSessionUpdate(editingMemorySessionId, { branchName: name, memorySettings });
+      props.onSessionUpdate(editingMemorySessionId, {
+        branchName: name,
+        storyTimeLabel: storyTimeLabelDraft.trim() || undefined,
+        memorySettings,
+      });
     } else {
       props.onBranchCreate({
         name,
         inheritRecentMemory: true,
         independentStory: false,
         memorySettings,
+        insertIndex: insertIndexDraft,
+        storyTimeLabel: storyTimeLabelDraft.trim() || undefined,
+        initialContent: initialContentDraft.trim() || undefined,
       });
     }
     setBranchName("");
+    setStoryTimeLabelDraft("");
+    setInitialContentDraft("");
+    setPlacementHint("");
     setEditingMemorySessionId(null);
     setBranchModalOpen(false);
+  };
+
+  const commitReorder = (movedId: string, targetId: string, position: "before" | "after") => {
+    const ordered = props.sessions.map((item) => item.id);
+    const fromIdx = ordered.indexOf(movedId);
+    if (fromIdx < 0) return;
+    ordered.splice(fromIdx, 1);
+    let targetIdx = ordered.indexOf(targetId);
+    if (targetIdx < 0) return;
+    if (position === "after") targetIdx += 1;
+    ordered.splice(targetIdx, 0, movedId);
+    props.onSessionsReorder(ordered);
+  };
+
+  const startRowDrag = (event: React.PointerEvent<HTMLButtonElement>, sessionId: string) => {
+    if (sortLocked || props.sessions.length < 2) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const handle = event.currentTarget;
+    try { handle.setPointerCapture(event.pointerId); } catch {}
+    setDraggingSessionId(sessionId);
+    let latestTarget: { sessionId: string; position: "before" | "after" } | null = null;
+
+    const onMove = (moveEvent: PointerEvent) => {
+      const listNode = directoryListRef.current;
+      if (!listNode) return;
+      const rows = Array.from(listNode.querySelectorAll<HTMLElement>("[data-directory-session-id]"));
+      let bestId: string | null = null;
+      let bestPos: "before" | "after" = "after";
+      let minDist = Infinity;
+      for (const row of rows) {
+        const rowId = row.dataset.directorySessionId;
+        if (!rowId || rowId === sessionId) continue;
+        const rect = row.getBoundingClientRect();
+        const mid = rect.top + rect.height / 2;
+        const dist = Math.abs(moveEvent.clientY - mid);
+        if (dist < minDist) {
+          minDist = dist;
+          bestId = rowId;
+          bestPos = moveEvent.clientY < mid ? "before" : "after";
+        }
+      }
+      if (bestId) {
+        latestTarget = { sessionId: bestId, position: bestPos };
+        setDropIndicator(latestTarget);
+      }
+    };
+
+    const onEnd = () => {
+      document.removeEventListener("pointermove", onMove);
+      document.removeEventListener("pointerup", onEnd);
+      document.removeEventListener("pointercancel", onEnd);
+      setDraggingSessionId(null);
+      setDropIndicator(null);
+      if (latestTarget && latestTarget.sessionId !== sessionId) {
+        commitReorder(sessionId, latestTarget.sessionId, latestTarget.position);
+      }
+    };
+
+    document.addEventListener("pointermove", onMove);
+    document.addEventListener("pointerup", onEnd);
+    document.addEventListener("pointercancel", onEnd);
   };
 
   const addTag = () => {
@@ -280,8 +410,19 @@ export function StoryPaginationManager(props: StoryPaginationManagerProps) {
               <div className="story-directory-head">
                 <h2>目录</h2>
                 <div>
+                  <button
+                    type="button"
+                    className="story-sort-lock-btn"
+                    data-unlocked={!sortLocked ? "true" : undefined}
+                    onClick={toggleSortLock}
+                    aria-pressed={!sortLocked}
+                    title={sortLocked ? "点击解锁主线/分线拖动排序" : "点击锁定当前排序"}
+                  >
+                    {sortLocked ? <LockClosedIcon width={13} /> : <LockOpenIcon width={13} />}
+                    {sortLocked ? "已锁定" : "拖动中"}
+                  </button>
                   <button type="button" onClick={props.onExportAll}><ArrowDownTrayIcon width={14} />导出全部</button>
-                  <button type="button" onClick={openNewBranch}><PlusIcon width={14} />增加分线</button>
+                  <button type="button" onClick={() => openNewBranch()}><PlusIcon width={14} />增加分线</button>
                   <button
                     type="button"
                     disabled={!deleteSelection.length}
@@ -295,62 +436,107 @@ export function StoryPaginationManager(props: StoryPaginationManagerProps) {
                   ><TrashIcon width={14} />删除</button>
                 </div>
               </div>
-              <div className="story-directory-list">
+              <p className="story-directory-timeline-hint">
+                {sortLocked
+                  ? "已锁定排序，防止误触；点「已锁定」解锁后可拖动主线/分线上下调整顺序，或在任意节之间插入新故事。"
+                  : "已解锁排序：按住右侧 ⋮⋮ 把手即可上下拖动主线与分线；也可点击节间「＋ 在此处插入故事」。"}
+              </p>
+              <div className="story-directory-list story-directory-timeline" ref={directoryListRef}>
+                {!sortLocked ? (
+                  <div className="story-insert-slot">
+                    <button type="button" onClick={() => openNewBranch(0)}>
+                      <PlusIcon width={12} />在此处插入新故事（最前）
+                    </button>
+                  </div>
+                ) : null}
                 {props.sessions.map((session, index) => {
                   const isMain = (session.branchId || "main") === "main";
                   const isSelected = deleteSelection.includes(session.id);
+                  const isDragging = draggingSessionId === session.id;
+                  const dropPos = dropIndicator?.sessionId === session.id ? dropIndicator.position : undefined;
+                  const timeTagText = session.storyTimeLabel?.trim() || (isMain ? "主线基准" : `时间点 ${index + 1}`);
                   return (
-                    <div key={session.id} className="story-directory-row" data-active={session.id === props.activeSessionId ? "true" : undefined}>
-                      <label className="story-directory-check">
-                        <input
-                          type="checkbox"
-                          disabled={isMain}
-                          checked={!isMain && isSelected}
-                          onChange={(event) => setDeleteSelection((current) => event.target.checked ? [...current, session.id] : current.filter((id) => id !== session.id))}
-                        />
-                      </label>
-                      <div className="story-directory-open" role="button" tabIndex={0} onClick={() => {
-                        props.onSessionSelect(session.id);
-                        setCatalogOpen(false);
-                      }} onKeyDown={(event) => {
-                        if (event.key === "Enter" || event.key === " ") {
-                          event.preventDefault();
+                    <div key={session.id} className="story-timeline-item">
+                      <div
+                        data-directory-session-id={session.id}
+                        className={`story-directory-row${isDragging ? " is-dragging" : ""}`}
+                        data-active={session.id === props.activeSessionId ? "true" : undefined}
+                        data-drop={dropPos}
+                      >
+                        <div className="story-timeline-rail" aria-hidden="true">
+                          <span className={`story-timeline-dot${isMain ? " is-main" : ""}`} />
+                        </div>
+                        <label className="story-directory-check">
+                          <input
+                            type="checkbox"
+                            disabled={isMain}
+                            checked={!isMain && isSelected}
+                            onChange={(event) => setDeleteSelection((current) => event.target.checked ? [...current, session.id] : current.filter((id) => id !== session.id))}
+                          />
+                        </label>
+                        <div className="story-directory-open" role="button" tabIndex={0} onClick={() => {
                           props.onSessionSelect(session.id);
                           setCatalogOpen(false);
-                        }
-                      }}>
-                        <span className="story-directory-number">第 {index + 1} 节</span>
-                        <span>
-                          {isMain ? <strong>主线剧情</strong> : (
-                            <input
-                              value={session.branchName || "分线剧情"}
-                              aria-label="分线名称"
-                              onClick={(event) => event.stopPropagation()}
-                              onKeyDown={(event) => event.stopPropagation()}
-                              onChange={(event) => props.onSessionUpdate(session.id, { branchName: event.target.value })}
-                            />
-                          )}
-                          <small>
-                            {isMain ? "默认主线 · 不可更名删除" : [
-                              session.independentStory ? "独立剧情" : "角色记忆",
-                              session.inheritRecentMemory ? "已继承最近记忆" : "从创建时开始",
-                            ].join(" · ")}
-                          </small>
-                          <small className="story-directory-date">最近聊天：{session.lastMessageAt || session.lastMessageId ? new Date(session.lastMessageAt || session.updatedAt).toLocaleString() : "还没有聊天"}</small>
-                        </span>
+                        }} onKeyDown={(event) => {
+                          if (event.key === "Enter" || event.key === " ") {
+                            event.preventDefault();
+                            props.onSessionSelect(session.id);
+                            setCatalogOpen(false);
+                          }
+                        }}>
+                          <span className="story-directory-number">
+                            <em>第 {index + 1} 节</em>
+                            <small className="story-timeline-tag">{timeTagText}</small>
+                          </span>
+                          <span>
+                            {isMain ? <strong>{session.branchName || "主线剧情"}</strong> : (
+                              <input
+                                value={session.branchName || "分线剧情"}
+                                aria-label="分线名称"
+                                onClick={(event) => event.stopPropagation()}
+                                onKeyDown={(event) => event.stopPropagation()}
+                                onChange={(event) => props.onSessionUpdate(session.id, { branchName: event.target.value })}
+                              />
+                            )}
+                            <small>
+                              {isMain ? "默认主线 · 不可删除，可拖动排序" : [
+                                session.independentStory ? "独立剧情" : "角色记忆",
+                                session.inheritRecentMemory ? "已继承最近记忆" : "从创建时开始",
+                              ].join(" · ")}
+                            </small>
+                            <small className="story-directory-date">最近聊天：{session.lastMessageAt || session.lastMessageId ? new Date(session.lastMessageAt || session.updatedAt).toLocaleString() : "还没有聊天"}</small>
+                          </span>
+                        </div>
+                        <div className="story-directory-actions">
+                          {!sortLocked ? (
+                            <button
+                              type="button"
+                              className="story-drag-handle"
+                              aria-label={`拖动调整${isMain ? "主线剧情" : (session.branchName || "分线")}顺序`}
+                              onPointerDown={(event) => startRowDrag(event, session.id)}
+                            >
+                              <GripVertical size={15} />
+                            </button>
+                          ) : null}
+                          {!isMain && session.independentStory && !session.includedInMemoryAt ? (
+                            <button type="button" className="story-branch-memory" onClick={() => {
+                              if (window.confirm("结束这条独立剧情并把剧情摘要加入角色记忆？")) {
+                                const now = new Date().toISOString();
+                                props.onSessionUpdate(session.id, { endedAt: now, includedInMemoryAt: now });
+                              }
+                            }}>结束并加入记忆</button>
+                          ) : null}
+                          <button type="button" className="story-branch-memory" onClick={() => openBranchMemorySettings(session)}>记忆设置</button>
+                          <button type="button" className="story-branch-export" aria-label={`导出${session.branchName || "剧情"}`} onClick={() => props.onExportSession(session.id)}><ArrowDownTrayIcon width={14} /></button>
+                        </div>
                       </div>
-                      <div className="story-directory-actions">
-                        {!isMain && session.independentStory && !session.includedInMemoryAt ? (
-                          <button type="button" className="story-branch-memory" onClick={() => {
-                            if (window.confirm("结束这条独立剧情并把剧情摘要加入角色记忆？")) {
-                              const now = new Date().toISOString();
-                              props.onSessionUpdate(session.id, { endedAt: now, includedInMemoryAt: now });
-                            }
-                          }}>结束并加入记忆</button>
-                        ) : null}
-                        <button type="button" className="story-branch-memory" onClick={() => openBranchMemorySettings(session)}>记忆设置</button>
-                        <button type="button" className="story-branch-export" aria-label={`导出${session.branchName || "剧情"}`} onClick={() => props.onExportSession(session.id)}><ArrowDownTrayIcon width={14} /></button>
-                      </div>
+                      {!sortLocked ? (
+                        <div className="story-insert-slot">
+                          <button type="button" onClick={() => openNewBranch(index + 1)}>
+                            <PlusIcon width={12} />在此处插入新故事
+                          </button>
+                        </div>
+                      ) : null}
                     </div>
                   );
                 })}
@@ -390,8 +576,38 @@ export function StoryPaginationManager(props: StoryPaginationManagerProps) {
           if (event.target === event.currentTarget) { setBranchModalOpen(false); setEditingMemorySessionId(null); }
         }}>
           <section className="story-dialog" role="dialog" aria-modal="true" aria-label={editingMemorySessionId ? "分线记忆设置" : "增加分线"}>
-            <header><strong>{editingMemorySessionId ? "分线记忆设置" : "增加分线"}</strong><button type="button" onClick={() => { setBranchModalOpen(false); setEditingMemorySessionId(null); }}><XMarkIcon width={16} /></button></header>
-            <label className="story-settings-field"><span>分线名称</span><input autoFocus value={branchName} onChange={(event) => setBranchName(event.target.value)} placeholder="例如：雨夜之后" /></label>
+            <header><strong>{editingMemorySessionId ? "分线记忆设置" : "增加分线 / 插入故事"}</strong><button type="button" onClick={() => { setBranchModalOpen(false); setEditingMemorySessionId(null); }}><XMarkIcon width={16} /></button></header>
+            <label className="story-settings-field"><span>{editingMemorySessionId ? "章节名称" : "分线 / 故事名称"}</span><input autoFocus value={branchName} onChange={(event) => setBranchName(event.target.value)} placeholder="例如：雨夜之后 / 五年前的约定" /></label>
+            <label className="story-settings-field"><span>时间线标签（展示在目录左侧时间线上）</span><input value={storyTimeLabelDraft} onChange={(event) => setStoryTimeLabelDraft(event.target.value)} placeholder="例如：三年前 · 初雪夜" /></label>
+            {!editingMemorySessionId ? (
+              <div className="story-timeline-insert-box">
+                <label className="story-settings-field">
+                  <span>导入或粘贴文章内容（用于 AI/规则自动识别放置位置，可选）</span>
+                  <textarea value={initialContentDraft} onChange={(event) => setInitialContentDraft(event.target.value)} placeholder="粘贴已有剧情文章或写一段大纲，点下方识别按钮可自动推荐插入到第几节…" />
+                </label>
+                <div className="story-timeline-analyze-row">
+                  <button type="button" className="story-timeline-analyze-btn" disabled={analyzingPlacement || (!branchName.trim() && !initialContentDraft.trim())} onClick={() => { void handleAnalyzePlacement(); }}>
+                    <SparklesIcon width={13} />
+                    {analyzingPlacement ? "正在识别时间位置…" : "识别文章内容并确认放置位置"}
+                  </button>
+                </div>
+                {placementHint ? <p className="story-timeline-analyze-hint">{placementHint}</p> : null}
+                <label className="story-settings-field">
+                  <span>放置到时间线位置</span>
+                  <select value={insertIndexDraft} onChange={(event) => setInsertIndexDraft(Number(event.target.value))}>
+                    <option value={0}>放在最前面（第 1 节之前）</option>
+                    {props.sessions.map((item, idx) => {
+                      const label = (item.branchId || "main") === "main" ? (item.branchName || "主线剧情") : (item.branchName || `分线 ${idx + 1}`);
+                      return (
+                        <option key={item.id} value={idx + 1}>
+                          插在「第 {idx + 1} 节 · {label}」之后
+                        </option>
+                      );
+                    })}
+                  </select>
+                </label>
+              </div>
+            ) : null}
             <p className="story-settings-note">下面每个开关独立生效。关闭读取不会清空本分线聊天历史；关闭写入只影响之后产生的新记忆，不删除旧数据。</p>
             <div className="story-memory-settings-list">
               {([

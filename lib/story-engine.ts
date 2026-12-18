@@ -463,3 +463,123 @@ export function rebuildStorySessionRenderCache(characterId: string, sessionId: s
   replaceStoryMessages(sessionId, rebuilt);
   return rebuilt;
 }
+
+export type StoryTimelinePlacementRecommendation = {
+  /** 建议插入到排序后第几个位置（0 表示最前面，sessions.length 表示最后面）。 */
+  recommendedIndex: number;
+  /** 从文章/剧情标题或正文提取的建议时间线标签（如「三年前 · 初雪」）。 */
+  suggestedTimeLabel: string;
+  /** 识别理由说明。 */
+  reason: string;
+  /** 识别方式：ai 或 rule。 */
+  source: "ai" | "rule";
+};
+
+function stripMarkupForTimelineAnalysis(text: string): string {
+  return text
+    .replace(/<(?:think|thinking|story_status|story_theater|summary)[^>]*>[\s\S]*?<\/(?:think|thinking|story_status|story_theater|summary)>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function inferTimeLabelByRules(title: string, content: string): string {
+  const combined = `${title}\n${content}`;
+  const explicitMatch = combined.match(/(\d{4}\s*年(?:\s*\d{1,2}\s*月(?:\s*\d{1,2}\s*日)?)?|[一二三四五六七八九十百\d]+\s*年前(?:\s*[春夏秋冬初雪盛夏深秋寒冬]*)?|(?:少年|童年|中学|高中|大学|相遇前|初遇|重逢|旧日|过去|去年|那年)(?:[·\s]*[春夏秋冬夜晚雨雪晴]*))/);
+  if (explicitMatch && explicitMatch[1]) {
+    return explicitMatch[1].replace(/\s+/g, " ").trim().slice(0, 24);
+  }
+  return "";
+}
+
+/** 根据文章内容与已有主线/分线目录，识别合适的放置时间线位置与时间标签。 */
+export async function analyzeStoryTimelinePlacement(
+  characterId: string,
+  params: {
+    articleTitle: string;
+    articleContent: string;
+    existingSessions: Array<{
+      id: string;
+      branchId?: string;
+      branchName?: string;
+      storyTimeLabel?: string;
+      lastMessagePreview?: string;
+      createdAt?: string;
+    }>;
+  },
+): Promise<StoryTimelinePlacementRecommendation> {
+  const existing = params.existingSessions;
+  const fallbackLabel = inferTimeLabelByRules(params.articleTitle, params.articleContent) || "新故事节点";
+  const cleanedBody = stripMarkupForTimelineAnalysis(params.articleContent).slice(0, 1800);
+  const titleText = params.articleTitle.trim() || "未命名故事";
+
+  if (!existing.length) {
+    return {
+      recommendedIndex: 0,
+      suggestedTimeLabel: fallbackLabel,
+      reason: "当前目录为空，将作为第 1 节放入时间线。",
+      source: "rule",
+    };
+  }
+
+  try {
+    const { apiConfig, preset, regexes } = resolveStoryConfigs(characterId);
+    const directoryDesc = existing.map((item, idx) => {
+      const name = (item.branchId || "main") === "main" ? "主线剧情" : (item.branchName || `分线 ${idx + 1}`);
+      const timeTag = item.storyTimeLabel ? `时间线标签「${item.storyTimeLabel}」` : "未标时间";
+      const snippet = loadStoryMessages(item.id)
+        .slice(0, 2)
+        .map((msg) => stripMarkupForTimelineAnalysis(msg.rawContent).slice(0, 120))
+        .filter(Boolean)
+        .join(" / ") || item.lastMessagePreview || "（暂无正文）";
+      return `[位置 ${idx}] ${name}｜${timeTag}｜摘要：${snippet}`;
+    }).join("\n");
+
+    const prompt = `你是一个剧情时间线编辑助手。请阅读「待插入故事内容」以及「当前故事目录（按时间线从早到晚排列）」，判断新故事按剧情发生的时间先后应该放在第几个位置。\n\n当前目录（索引 0 到 ${existing.length - 1}，共 ${existing.length} 节）：\n${directoryDesc}\n\n待插入故事标题：${titleText}\n待插入故事内容：\n${cleanedBody || "（仅提供了标题）"}\n\n请只输出一行合法 JSON（不要 markdown 代码块），格式如下：\n{"insertIndex": 整数(0到${existing.length}之间，0表示放在最前面，${existing.length}表示放在最后面), "timeLabel": "从内容提炼的简短时间标签（不超过14字，例如：三年前·初雪 / 相遇后·夏夜）", "reason": "不超过40字的判断依据"}`;
+
+    const raw = await sendLLMRequest(
+      apiConfig,
+      preset,
+      [{ role: "user", content: prompt }],
+      regexes,
+      { characterName: "时间线助手", userName: "用户" },
+      { skipOutputRegex: true, appId: "story", appTags: ["story", "timeline_analyze"] },
+    );
+
+    const jsonMatch = raw.match(/\{[\s\S]*\}/);
+    if (jsonMatch) {
+      const parsed = JSON.parse(jsonMatch[0]) as { insertIndex?: unknown; timeLabel?: unknown; reason?: unknown };
+      const idxRaw = Number(parsed.insertIndex);
+      const recommendedIndex = Number.isFinite(idxRaw)
+        ? Math.max(0, Math.min(existing.length, Math.trunc(idxRaw)))
+        : existing.length;
+      const suggestedTimeLabel = typeof parsed.timeLabel === "string" && parsed.timeLabel.trim()
+        ? parsed.timeLabel.trim().slice(0, 24)
+        : fallbackLabel;
+      const reason = typeof parsed.reason === "string" && parsed.reason.trim()
+        ? parsed.reason.trim().slice(0, 80)
+        : "已结合既有章节时间线与正文脉络给出放置建议。";
+      return {
+        recommendedIndex,
+        suggestedTimeLabel,
+        reason,
+        source: "ai",
+      };
+    }
+  } catch {
+    // AI 未配置或调用失败时回落规则启发式识别，保证始终可用
+  }
+
+  // 规则兜底：若能识别出“前/少年/过去/旧”倾向往前排，否则放到末尾
+  const lowerHint = `${titleText} ${cleanedBody}`;
+  const isPastHint = /(年前|以前|过去|童年|少年|中学|高中|大学|相遇前|从前|旧事|回忆|初遇)/.test(lowerHint);
+  const recommendedIndex = isPastHint ? 0 : existing.length;
+  return {
+    recommendedIndex,
+    suggestedTimeLabel: fallbackLabel,
+    reason: isPastHint
+      ? "内容包含早期/回忆时间线索，建议放在较前位置（可在下方手动微调）。"
+      : "未检测到更早时间线索，建议追加到末尾或手动选择插入位置。",
+    source: "rule",
+  };
+}

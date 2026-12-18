@@ -52,6 +52,7 @@ type StorySettingsPageProps = {
   onBranchCreate: (input: StoryBranchCreateInput) => void;
   onBranchDelete: (sessionIds: string[]) => void;
   onSessionUpdate: (sessionId: string, updates: Partial<StorySession>) => void;
+  onSessionsReorder: (orderedSessionIds: string[]) => void;
   onExportSession: (sessionId: string) => void;
   onExportAll: () => void;
   onUiPrefsChange: (prefs: StoryUiPrefs) => void;
@@ -586,6 +587,7 @@ export function StorySettingsPage(props: StorySettingsPageProps) {
           onBranchCreate={props.onBranchCreate}
           onBranchDelete={props.onBranchDelete}
           onSessionUpdate={props.onSessionUpdate}
+          onSessionsReorder={props.onSessionsReorder}
           onExportSession={props.onExportSession}
           onExportAll={props.onExportAll}
         />
