@@ -2835,7 +2835,7 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
                     continue;
                 }
                 if (part.mediaType === "group_admin_notice") {
-                    if (!isFirst && !revealOptions?.instantReveal) await abortableDelay(800, guard?.signal);
+                    if (!isFirst && !revealOptions?.instantReveal) await abortableDelay(1200, guard?.signal);
                     throwIfGenerationStopped(guard);
                     const applied = applyAIGroupAdminAction(r.characterId, part.mediaData);
                     if (!applied) continue; // 无权限/名字不合法：整个标签静默丢弃
@@ -2863,7 +2863,7 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
                 if (part.mediaType === "poke") {
                     const pokeSender = (part.mediaData?.pokeSender === "我" ? r.characterName : part.mediaData?.pokeSender) || r.characterName;
                     const pokeTarget = part.mediaData?.pokeTarget || "某人";
-                    if (!isFirst && !revealOptions?.instantReveal) await abortableDelay(800, guard?.signal);
+                    if (!isFirst && !revealOptions?.instantReveal) await abortableDelay(1200, guard?.signal);
                     throwIfGenerationStopped(guard);
                     isFirst = false;
                     const msg = pushChatMessage({
@@ -2894,9 +2894,9 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
                     const groupStateValues = getCurrentStateForCharacter(r.characterId);
                     const highEnergy = groupStateValues.some(sv => /兴奋|焦虑|急|激动|生气|愤怒/.test(sv.name) && sv.value >= 65);
                     const lowEnergy = groupStateValues.some(sv => /低落|困|犹豫|冷淡|难过/.test(sv.name) && sv.value >= 65);
-                    const pace = highEnergy ? 0.78 : lowEnergy ? 1.22 : 1;
-                    const baseMs = part.mediaType === "sticker" ? 450 : (520 + Math.min(2200, partLen * 34));
-                    const waitMs = Math.round(Math.max(400, Math.min(3400, baseMs * pace * (0.88 + Math.random() * 0.24))));
+                    const pace = highEnergy ? 0.8 : lowEnergy ? 1.26 : 1;
+                    const baseMs = part.mediaType === "sticker" ? 950 : (1100 + Math.min(4800, partLen * 85));
+                    const waitMs = Math.round(Math.max(850, Math.min(6800, baseMs * pace * (0.88 + Math.random() * 0.24))));
                     await abortableDelay(waitMs, guard?.signal);
                 }
                 throwIfGenerationStopped(guard);
@@ -3453,18 +3453,17 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
             const contentLen = (draft.content || "").trim().length;
             const mediaType = draft.mediaType;
 
-            // 1) 基础思考/组织时间 + 按字符数模拟打字耗时
-            let delay = 520;
+            // 1) 真人打字节奏：选表情/发卡片约 0.9~1.6s；纯文字模拟读完上句+停顿+逐字敲击（约 1.1s 起步，每字 ~95ms，长段最多 ~6.2s）
+            let delay = 1100;
             if (mediaType === "sticker") {
-                delay = 420 + Math.random() * 260;
+                delay = 850 + Math.random() * 650;
             } else if (mediaType === "image" || mediaType === "audio") {
-                delay = 900 + Math.min(1800, (draft.mediaData?.label?.length || 12) * 28);
+                delay = 1600 + Math.min(3400, (draft.mediaData?.label?.length || 12) * 55);
             } else if (mediaType === "red_packet" || mediaType === "transfer" || mediaType === "location" || mediaType === "music_share" || mediaType === "app_card") {
-                delay = 780 + Math.random() * 320;
+                delay = 1450 + Math.random() * 750;
             } else {
-                // 纯文字：短句约 650-950ms，中等 1.1-1.9s，长句最多 ~3.2s
-                const typingMs = Math.min(2500, contentLen * 36);
-                delay = 480 + typingMs;
+                const typingMs = Math.min(5200, contentLen * 95);
+                delay = 1050 + typingMs;
             }
 
             // 2) 根据当前情绪/状态值调节节奏系数（不改动角色人设，仅影响弹条间隔）
@@ -3482,17 +3481,17 @@ export function ChatRoom({ session, onBack, onDeleted, isActive = true }: ChatRo
             const calm = getMoodVal(/平静|倦|困|低落|难过|悲伤|犹豫|冷淡|防备/);
             const affection = getMoodVal(/好感|依赖|亲密|开心|愉悦/);
 
-            if (anxiety !== null && anxiety >= 65) paceMultiplier *= 0.72; // 急切/激动时语速和连发更快
-            if (anger !== null && anger >= 70) paceMultiplier *= contentLen < 16 ? 0.68 : 1.12; // 生气时短句连怼更快，长段憋大招略停顿
-            if (calm !== null && calm >= 65) paceMultiplier *= 1.25; // 犹豫/低落/疲惫时打字更慢、停顿更久
-            if (affection !== null && affection >= 75 && index === 1) paceMultiplier *= 0.88;
+            if (anxiety !== null && anxiety >= 65) paceMultiplier *= 0.78; // 急切/激动时语速和连发更快
+            if (anger !== null && anger >= 70) paceMultiplier *= contentLen < 16 ? 0.74 : 1.15; // 生气时短句连怼更快，长段憋大招略停顿
+            if (calm !== null && calm >= 65) paceMultiplier *= 1.28; // 犹豫/低落/疲惫时打字更慢、停顿更久
+            if (affection !== null && affection >= 75 && index === 1) paceMultiplier *= 0.9;
 
             // 3) 若语句以省略号或问号结尾，模拟稍长的停顿感；随机微扰避免机械感
             if (/[…\.]{2,}$|[？?]$/.test((draft.content || "").trim())) {
-                delay += 260;
+                delay += 450;
             }
             const jitter = 0.88 + Math.random() * 0.24;
-            return Math.round(Math.max(380, Math.min(3600, delay * paceMultiplier * jitter)));
+            return Math.round(Math.max(850, Math.min(7200, delay * paceMultiplier * jitter)));
         };
 
         // Display messages one by one with staggered delays; update preview and notice with the same rhythm.

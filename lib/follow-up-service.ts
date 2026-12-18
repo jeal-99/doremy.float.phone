@@ -71,7 +71,7 @@ function errorMessage(error: unknown): string {
 const MAX_FOLLOW_UPS = 10;
 const POLL_INTERVAL_MS = 3000; // check every 3 s
 const PERIOD_CARE_POLL_INTERVAL_MS = 60_000;
-const BACKGROUND_MESSAGE_STAGGER_MS = 800;
+const BACKGROUND_MESSAGE_STAGGER_MS = 1600;
 const SCHEDULED_OUTBOX_GRACE_MS = 8000;
 
 
